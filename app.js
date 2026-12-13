@@ -1372,6 +1372,10 @@
   if (qs.get("demo")) { var dt = qs.get("demo"); S.demo.on = dt !== "off"; if (S.demo.on && RANK[dt] != null) S.demo.tier = dt; if (qs.get("sample") === "1") sampleData(); if (qs.get("aimock")) S.demo.aiMock = qs.get("aimock") === "1"; save(); history.replaceState(null, "", location.pathname); }
   render();
   recheckLicense();
-  if ("serviceWorker" in navigator && location.protocol !== "file:") navigator.serviceWorker.register("sw.js").catch(function () {});
+  if ("serviceWorker" in navigator && location.protocol !== "file:") {
+    var hadCtl = !!navigator.serviceWorker.controller, reloaded = false;
+    navigator.serviceWorker.addEventListener("controllerchange", function () { if (hadCtl && !reloaded) { reloaded = true; if (V.queue) V.queue.then(function () { location.reload(); }); else location.reload(); } });
+    navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then(function (r) { r.update(); }).catch(function () {});
+  }
   window.__HT = { state: function () { return S; }, locked: locked, flush: function () { return V.queue; } }; // for automated tests
 })();
