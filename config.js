@@ -60,5 +60,5 @@ window.HT_CONFIG = {
   // Where customers email complaints, questions and feedback.
   SUPPORT_EMAIL: "hustletracker.help@gmail.com",
 
-  APP_VERSION: "1.1.1"
+  APP_VERSION: "1.2.0"
 };

@@ -64,16 +64,63 @@
     };
   }
   var S;
-  function load() {
-    try { S = Object.assign(defaults(), JSON.parse(localStorage.getItem(KEY) || "{}")); }
-    catch (e) { S = defaults(); }
+  /* ---------- Account + encryption ----------
+   * Each phone has one account. Everything is encrypted with AES-256-GCM using a
+   * key made from the user's password (PBKDF2-SHA256). The key lives only in
+   * memory while logged in; only the encrypted blob is ever saved. No servers.
+   * "Plain" mode (no login, unencrypted) is used only for ?demo= previews/tests. */
+  var VKEY = "ht:vault", PKEY = "ht:prefs", ITER = 310000;
+  var plain = /[?&]demo=/.test(location.search) || sessionStorage.getItem("ht:plain") === "1";
+  if (plain) sessionStorage.setItem("ht:plain", "1");
+  var V = { key: null, name: "", queue: Promise.resolve() };
+  var enc = new TextEncoder(), dec = new TextDecoder();
+  function b64(u8) { var s = ""; u8 = new Uint8Array(u8); for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]); return btoa(s); }
+  function unb64(s) { var b = atob(s), u = new Uint8Array(b.length); for (var i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; }
+  function vault() { try { return JSON.parse(localStorage.getItem(VKEY) || "null"); } catch (e) { return null; } }
+  function deriveKey(pw, salt, iter) {
+    return crypto.subtle.importKey("raw", enc.encode(pw), "PBKDF2", false, ["deriveKey"]).then(function (k) {
+      return crypto.subtle.deriveKey({ name: "PBKDF2", salt: salt, iterations: iter, hash: "SHA-256" }, k, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+    });
+  }
+  function sealWith(key, salt, iter, name, obj) {
+    var iv = crypto.getRandomValues(new Uint8Array(12));
+    return crypto.subtle.encrypt({ name: "AES-GCM", iv: iv }, key, enc.encode(JSON.stringify(obj))).then(function (ct) {
+      localStorage.setItem(VKEY, JSON.stringify({ v: 1, name: name, salt: b64(salt), iter: iter, iv: b64(iv), ct: b64(ct) }));
+    });
+  }
+  function openVault(pw) {
+    var vt = vault(); if (!vt) return Promise.reject(new Error("none"));
+    var salt = unb64(vt.salt);
+    return deriveKey(pw, salt, vt.iter).then(function (key) {
+      return crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(vt.iv) }, key, unb64(vt.ct)).then(function (pt) {
+        return { key: key, salt: salt, iter: vt.iter, data: JSON.parse(dec.decode(pt)) };
+      });
+    });
+  }
+  function normalize(obj) {
+    S = Object.assign(defaults(), obj || {});
     S.ai = Object.assign(defaults().ai, S.ai || {});
     S.demo = Object.assign(defaults().demo, S.demo || {});
     if (!Array.isArray(S.notes)) S.notes = [];
   }
+  function locked() { return !plain && !V.key; }
+  function load() {
+    if (plain) { try { normalize(JSON.parse(localStorage.getItem(KEY) || "{}")); } catch (e) { normalize({}); } return; }
+    normalize({});
+    var vt = vault(); V.name = vt ? vt.name : "";
+  }
+  function savePrefs() { try { localStorage.setItem(PKEY, JSON.stringify({ theme: S.theme, accent: S.accent })); } catch (e) {} }
   function save() {
-    try { localStorage.setItem(KEY, JSON.stringify(S)); }
-    catch (e) { toast("Couldn't save — your phone storage may be full."); }
+    if (plain) {
+      try { localStorage.setItem(KEY, JSON.stringify(S)); }
+      catch (e) { toast("Couldn't save — your phone storage may be full."); }
+      return;
+    }
+    if (!V.key) return;
+    savePrefs();
+    var snap = JSON.parse(JSON.stringify(S)), key = V.key, salt = V.salt, iter = V.iter, name = V.name;
+    V.queue = V.queue.then(function () { return sealWith(key, salt, iter, name, snap); })
+      .catch(function () { toast("Couldn't save — your phone storage may be full."); });
   }
   var UI = { tab: "home", period: "today", chart: "week", onbStep: 0, coachBusy: false, proposal: null, yearly: true };
 
@@ -206,6 +253,7 @@
   var app = document.getElementById("app");
   function render() {
     applyTheme();
+    if (locked()) { app.innerHTML = authScreen(); return; }
     if (!S.onboarded || !S.hustles.length) { app.innerHTML = onboarding(); return; }
     var body = { home: homeScreen, log: logScreen, stock: stockScreen, more: moreScreen }[UI.tab]();
     app.innerHTML = body + tabbar();
@@ -219,20 +267,39 @@
   function demoPill() { return S.demo.on ? '<span class="pill demo">DEMO · ' + tierLabel(S.demo.tier) + "</span>" : (tier() !== "free" ? '<span class="pill">' + tierLabel(tier()) + "</span>" : ""); }
 
   /* Onboarding */
+  function logo() { var l = document.querySelector('link[rel="icon"]'); return '<img class="logo" src="' + (l ? l.getAttribute("href") : "") + '" alt="">'; }
+  function pwField(name, label, ac) { return '<div class="field"><label for="f-' + name + '">' + label + '</label><input id="f-' + name + '" name="' + name + '" type="password" autocomplete="' + ac + '" autocapitalize="off" spellcheck="false"></div>'; }
+  function authScreen() {
+    var vt = vault();
+    if (vt) {
+      return '<div class="onb auth">' + logo() + '<h1>Welcome back' + (vt.name ? ", " + esc(vt.name) : "") + '</h1><p>Log in to open your hustles.</p>' +
+        '<input type="text" name="username" autocomplete="username" value="' + esc(vt.name || "") + '" hidden>' +
+        pwField("a-pw", "Password", "current-password") +
+        '<button class="btn btn-primary btn-block" data-act="auth-login" id="auth-go">Log in</button>' +
+        '<button class="link btn-block" data-act="auth-forgot" style="margin-top:10px">Forgot password?</button>' +
+        '<div class="spacer"></div><p class="fine">' + I.lock.replace("<svg", '<svg style="width:14px;height:14px;vertical-align:-2px"') + ' Your data is encrypted on this phone</p></div>';
+    }
+    return '<div class="onb auth">' + logo() + '<h1>Create your account</h1><p>Track sales, stock and profit for your side hustle.</p>' +
+      textField("a-name", "Your name", "", "e.g. Ben", 'autocomplete="username" autocapitalize="words"') +
+      pwField("a-pw", "Password", "new-password") + pwField("a-pw2", "Confirm password", "new-password") +
+      '<p class="help" style="margin:-4px 2px 14px">At least 6 characters. Everything is encrypted with this password, so nobody else can read it — not even us. That also means we can\'t reset it, so don\'t forget it.</p>' +
+      '<button class="btn btn-primary btn-block" data-act="auth-create" id="auth-go">Create account</button>' +
+      '<div class="spacer"></div><p class="fine">' + I.lock.replace("<svg", '<svg style="width:14px;height:14px;vertical-align:-2px"') + ' AES-256 encryption · no servers · free to start</p></div>';
+  }
   function onboarding() {
     if (UI.onbStep === 0) {
-      return '<div class="onb"><img class="logo" src="' + ((document.querySelector('link[rel="icon"]') || {}).href || "") + '" alt=""><div class="steps"><i class="on"></i><i></i></div>' +
-        '<h1>Run your hustle like a pro.</h1><p>Log a sale in one tap. See your profit, stock and who owes you — all in one place.</p>' +
+      return '<div class="onb">' + logo() + '<h1>Hi' + (V.name ? " " + esc(V.name) : "") + '!</h1><p>You don\'t have a hustle yet. Make one to start logging sales.</p>' +
         '<div class="list"><div class="row"><div class="ic sale">' + I.sale + '</div><div class="main"><div class="t">Know your real profit</div><div class="s">Money in minus what you spent</div></div></div>' +
         '<div class="row"><div class="ic">' + I.stock + '</div><div class="main"><div class="t">Stock that counts itself</div><div class="s">Every sale updates what\'s left</div></div></div>' +
-        '<div class="row"><div class="ic">' + I.shield + '</div><div class="main"><div class="t">Private by design</div><div class="s">No sign-up. Your data stays on your phone.</div></div></div></div>' +
-        '<div class="spacer"></div><button class="btn btn-primary btn-block" data-act="onb-next">Get started</button></div>';
+        '<div class="row"><div class="ic">' + I.shield + '</div><div class="main"><div class="t">Private by design</div><div class="s">Encrypted with your password, kept on your phone</div></div></div></div>' +
+        '<div class="spacer"></div><button class="btn btn-primary btn-block" data-act="onb-next">' + I.plus + 'Create a hustle</button>' +
+        (plain ? "" : '<button class="link btn-block" data-act="logout" style="margin-top:6px">Log out</button>') + '</div>';
     }
-    return '<div class="onb"><div class="steps"><i class="on"></i><i class="on"></i></div><h1>Set up in 20 seconds</h1><p>Just three things. You can change them later.</p>' +
+    return '<div class="onb"><div class="steps"><i class="on"></i><i class="on"></i></div><h1>Create a hustle</h1><p>Just three things. You can change them later.</p>' +
       textField("o-name", "Name your hustle", "", "e.g. Ben's Sodas", 'autocomplete="off" autofocus') +
       textField("o-item", "What do you sell?", "", "e.g. Dr Pepper, lawn mowing", 'autocomplete="off"') +
       moneyField("o-price", "Price for one", "", "") +
-      '<div class="spacer"></div><button class="btn btn-primary btn-block" data-act="onb-done">Start tracking</button>' +
+      '<div class="spacer"></div><button class="btn btn-primary btn-block" data-act="onb-done">Create hustle</button>' +
       '<button class="link btn-block" data-act="onb-back" style="margin-top:6px">Back</button></div>';
   }
 
@@ -360,7 +427,9 @@
       row("backup", I.upload, "Backup & restore", "Move your data to a new phone", "backup") + "</div>";
     out += '<h2 class="section-title">Account</h2><div class="list">' +
       row("plans", I.star, "Plans", "You're on " + tierLabel(t) + (S.demo.on ? " (demo)" : "")) +
-      row("license", I.key, "Enter license key", S.license && S.license.valid ? "Active · " + tierLabel(S.license.tier) : "Already subscribed? Unlock here") + "</div>";
+      row("license", I.key, "Enter license key", S.license && S.license.valid ? "Active · " + tierLabel(S.license.tier) : "Already subscribed? Unlock here") +
+      (plain ? "" : row("chpw", I.lock.replace(' stroke-width="2.5"', ""), "Change password", "Signed in as " + esc(V.name)) +
+        row("logout", I.back, "Log out", "Lock the app until you log in again")) + "</div>";
     out += '<h2 class="section-title">Settings</h2><div class="list">' +
       row("appearance", I.palette, "Appearance", { system: "Match phone", light: "Light", dark: "Dark" }[S.theme] + (has("themes") ? " · custom colors" : "")) +
       row("currency", I.sale, "Currency", esc(S.currency)) +
@@ -513,6 +582,7 @@
       .then(evaluatePurchase);
   }
   function recheckLicense() {
+    if (locked()) return;
     var L = S.license; if (!L || !L.key || !navigator.onLine) return;
     if (Date.now() - (L.checkedAt || 0) < C.RECHECK_DAYS * DAY) return;
     verifyLicense(L.key, false).then(function (r) {
@@ -534,9 +604,9 @@
       '<div class="actions"><button class="btn btn-primary" data-act="save-cur">Save</button></div>');
   }
   function aboutSheet() {
-    openSheet(head("Privacy & about") + '<div class="card" style="box-shadow:none;background:var(--surface-2)"><p style="margin-top:0"><b>Your data stays on your phone.</b> Hustle Tracker has no accounts and no servers. Everything you log is saved only in this browser on this device.</p>' +
+    openSheet(head("Privacy & about") + '<div class="card" style="box-shadow:none;background:var(--surface-2)"><p style="margin-top:0"><b>Your data stays on your phone, encrypted.</b> Your account lives on this device. Before anything is saved, it\'s locked with AES-256 encryption using a key made from your password. Hustle Tracker has no servers, so nobody else can read it — not even us.</p>' +
       "<p>The app only connects to the internet to: check your license key with Gumroad (just the key), and — only if you turn on AI Coach — send your hustle data to the AI company <i>you</i> pick, using <i>your</i> key.</p>" +
-      '<p>No ads. No trackers. If you clear your browser data or lose your phone, your data is gone — Pro members can back up to a file.</p>' +
+      '<p>No ads. No trackers. We can\'t reset a forgotten password. If you clear your browser data or lose your phone, your data is gone — Pro members can back up to a file.</p>' +
       '<p style="margin-bottom:0"><b>Questions or complaints?</b> Email <a href="mailto:' + esc(C.SUPPORT_EMAIL) + '?subject=Hustle%20Tracker">' + esc(C.SUPPORT_EMAIL) + '</a></p></div>' +
       '<p class="fine">Hustle Tracker v' + esc(C.APP_VERSION) + "</p>");
   }
@@ -1034,6 +1104,62 @@
     tab: function (d) { UI.tab = d.tab; closeSheet(); render(); window.scrollTo(0, 0); },
     period: function (d) { UI.period = d.v; render(); },
     chartmode: function (d) { UI.chart = d.v; render(); },
+    "auth-create": function () {
+      var n = val("a-name").trim(), p = val("a-pw"), p2 = val("a-pw2");
+      if (!n) return toast("Enter your name");
+      if (p.length < 6) return toast("Password needs at least 6 characters");
+      if (p !== p2) return toast("Passwords don't match");
+      var btn = document.getElementById("auth-go"); if (btn) { btn.disabled = true; btn.textContent = "Creating…"; }
+      var salt = crypto.getRandomValues(new Uint8Array(16)), old = null;
+      try { old = JSON.parse(localStorage.getItem(KEY) || "null"); } catch (e) {}
+      deriveKey(p, salt, ITER).then(function (key) {
+        normalize(old && old.hustles ? old : {});
+        if (S.demo) S.demo = defaults().demo;
+        V.key = key; V.salt = salt; V.iter = ITER; V.name = n;
+        return sealWith(key, salt, ITER, n, S);
+      }).then(function () { localStorage.removeItem(KEY); savePrefs(); UI.onbStep = 0; UI.tab = "home"; render(); toast("Account created"); recheckLicense(); })
+        .catch(function () { V.key = null; render(); toast("Couldn't create the account on this browser."); });
+    },
+    "auth-login": function () {
+      var p = val("a-pw"); if (!p) return toast("Enter your password");
+      var btn = document.getElementById("auth-go"); if (btn) { btn.disabled = true; btn.textContent = "Logging in…"; }
+      openVault(p).then(function (r) {
+        V.key = r.key; V.salt = r.salt; V.iter = r.iter; V.name = (vault() || {}).name || "";
+        normalize(r.data); savePrefs(); UI.tab = "home"; UI.onbStep = 0; render(); recheckLicense();
+      }).catch(function () {
+        if (btn) { btn.disabled = false; btn.textContent = "Log in"; }
+        var f = document.getElementById("f-a-pw"); if (f) { f.value = ""; f.focus(); }
+        toast("Wrong password. Try again.");
+      });
+    },
+    "auth-forgot": function () {
+      openSheet(head("Forgot your password?", "Your data is encrypted with your password and never leaves this phone, so there's no way to reset it — that's what keeps it private.") +
+        '<p class="muted" style="font-size:14px">If you can\'t remember it, you can erase this account and start fresh. Your paid plan isn\'t lost: just paste your license key again.</p>' +
+        '<div class="actions"><button class="btn btn-plain" data-act="close">Keep trying</button><button class="btn btn-danger" data-act="auth-erase">Erase and start over</button></div>');
+    },
+    "auth-erase": function () { localStorage.removeItem(VKEY); localStorage.removeItem(KEY); V = { key: null, name: "", queue: Promise.resolve() }; normalize({}); closeSheet(); render(); toast("Account erased"); },
+    logout: function () {
+      if (plain) return;
+      if (UI.noteId) flushNote(false);
+      V.queue.then(function () { V.key = null; V.salt = null; normalize({}); V.name = (vault() || {}).name || ""; closeSheet(); UI.tab = "home"; UI.onbStep = 0; render(); toast("Logged out"); });
+    },
+    chpw: function () {
+      openSheet(head("Change password", "Your data gets re-encrypted with the new password.") +
+        pwField("c-old", "Current password", "current-password") + pwField("c-new", "New password", "new-password") + pwField("c-new2", "Confirm new password", "new-password") +
+        '<div class="actions"><button class="btn btn-plain" data-act="close">Cancel</button><button class="btn btn-primary" data-act="chpw-save">Save</button></div>');
+    },
+    "chpw-save": function () {
+      var o = sheetVal("c-old"), n1 = sheetVal("c-new"), n2 = sheetVal("c-new2");
+      if (n1.length < 6) return toast("New password needs at least 6 characters");
+      if (n1 !== n2) return toast("New passwords don't match");
+      V.queue.then(function () { return openVault(o); }).then(function () {
+        var salt = crypto.getRandomValues(new Uint8Array(16));
+        return deriveKey(n1, salt, ITER).then(function (key) {
+          return sealWith(key, salt, ITER, V.name, S).then(function () { V.key = key; V.salt = salt; V.iter = ITER; });
+        });
+      }).then(function () { closeSheet(); toast("Password changed"); })
+        .catch(function () { toast("Current password is wrong"); });
+    },
     "onb-next": function () { UI.onbStep = 1; render(); setTimeout(function () { var f = document.getElementById("f-o-name"); if (f) f.focus(); }, 50); },
     "onb-back": function () { UI.onbStep = 0; render(); },
     "onb-done": function () {
@@ -1234,6 +1360,7 @@
   document.addEventListener("change", function (ev) { if (ev.target.id === "restore-file" && ev.target.files[0]) restoreData(ev.target.files[0]); });
   document.addEventListener("keydown", function (ev) {
     if (ev.key === "Enter" && ev.target.name === "ask") { ev.preventDefault(); A.ask(); }
+    if (ev.key === "Enter" && /^a-/.test(ev.target.name || "")) { ev.preventDefault(); var g = document.getElementById("auth-go"); if (g && !g.disabled) g.click(); }
     if (ev.key === "Escape") closeSheet();
   });
   window.addEventListener("online", recheckLicense);
@@ -1245,5 +1372,5 @@
   render();
   recheckLicense();
   if ("serviceWorker" in navigator && location.protocol !== "file:") navigator.serviceWorker.register("sw.js").catch(function () {});
-  window.__HT = { state: function () { return S; } }; // for automated tests
+  window.__HT = { state: function () { return S; }, locked: locked, flush: function () { return V.queue; } }; // for automated tests
 })();

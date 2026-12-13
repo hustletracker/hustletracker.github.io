@@ -19,7 +19,7 @@
     // Apply the saved/system theme before first paint (no flash).
     (function () {
       try {
-        var s = JSON.parse(localStorage.getItem("ht:v1") || "{}");
+        var s = JSON.parse(localStorage.getItem("ht:prefs") || localStorage.getItem("ht:v1") || "{}");
         var m = s.theme && s.theme !== "system" ? s.theme
           : (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
         document.documentElement.dataset.mode = m;
