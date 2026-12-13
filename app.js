@@ -280,7 +280,7 @@
         '<div class="spacer"></div><p class="fine">' + I.lock.replace("<svg", '<svg style="width:14px;height:14px;vertical-align:-2px"') + ' Your data is encrypted on this phone</p></div>';
     }
     return '<div class="onb auth">' + logo() + '<h1>Create your account</h1><p>Track sales, stock and profit for your side hustle.</p>' +
-      textField("a-name", "Your name", "", "e.g. Ben", 'autocomplete="username" autocapitalize="words"') +
+      textField("a-name", "Username", "", "e.g. sunnyseller22", 'autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="24"') +
       pwField("a-pw", "Password", "new-password") + pwField("a-pw2", "Confirm password", "new-password") +
       '<p class="help" style="margin:-4px 2px 14px">At least 6 characters. Everything is encrypted with this password, so nobody else can read it — not even us. That also means we can\'t reset it, so don\'t forget it.</p>' +
       '<button class="btn btn-primary btn-block" data-act="auth-create" id="auth-go">Create account</button>' +
@@ -296,8 +296,8 @@
         (plain ? "" : '<button class="link btn-block" data-act="logout" style="margin-top:6px">Log out</button>') + '</div>';
     }
     return '<div class="onb"><div class="steps"><i class="on"></i><i class="on"></i></div><h1>Create a hustle</h1><p>Just three things. You can change them later.</p>' +
-      textField("o-name", "Name your hustle", "", "e.g. Ben's Sodas", 'autocomplete="off" autofocus') +
-      textField("o-item", "What do you sell?", "", "e.g. Dr Pepper, lawn mowing", 'autocomplete="off"') +
+      textField("o-name", "Name your hustle", "", "e.g. Maya's Bracelets", 'autocomplete="off" autofocus') +
+      textField("o-item", "What do you sell?", "", "e.g. bracelets, dog walking", 'autocomplete="off"') +
       moneyField("o-price", "Price for one", "", "") +
       '<div class="spacer"></div><button class="btn btn-primary btn-block" data-act="onb-done">Create hustle</button>' +
       '<button class="link btn-block" data-act="onb-back" style="margin-top:6px">Back</button></div>';
@@ -460,7 +460,7 @@
   function expenseSheet(pid) {
     var h = hustle();
     openSheet(head("Restock / expense", "Anything you spent money on for your hustle.") +
-      textField("what", "What did you buy?", "", "e.g. 12-pack, gas, supplies", "autofocus") +
+      textField("what", "What did you buy?", "", "e.g. supplies, gas, beads", "autofocus") +
       moneyField("cost", "Total cost", "") + productPicker(h, pid == null ? (h.products[0] || {}).id : pid, true) +
       qtyField("qty", "Items added to stock", h.products.length ? 12 : 0) +
       '<p class="help muted" style="font-size:12px;margin:-6px 2px 0">Use 0 if this didn\'t add stock (like gas or ads).</p>' +
@@ -500,7 +500,7 @@
   }
   function productSheet(id) {
     var p = product(id), s = p ? stockOf(p) : null;
-    openSheet(head(p ? "Edit item" : "Add an item") + textField("pname", "Name", p ? p.name : "", "e.g. Sprite", p ? "" : "autofocus") +
+    openSheet(head(p ? "Edit item" : "Add an item") + textField("pname", "Name", p ? p.name : "", "e.g. Lemonade", p ? "" : "autofocus") +
       moneyField("pprice", "Price each", p ? p.price.toFixed(2) : "") +
       '<div class="field"><label for="f-pcount">How many do you have right now?</label><input id="f-pcount" name="pcount" inputmode="numeric" value="' + (s == null ? "" : s) + '" placeholder="Leave blank to skip counting"></div>' +
       '<div class="field"><label for="f-plow">Warn me when stock hits</label><input id="f-plow" name="plow" inputmode="numeric" value="' + (p && p.lowAt != null ? p.lowAt : 3) + '"></div>' +
@@ -513,12 +513,12 @@
       '<div class="actions"><button class="btn btn-plain" data-act="rename-hustle">Save name</button><button class="btn btn-primary" data-act="' + (canAdd ? "new-hustle" : "plans") + '" data-why="multi">' + I.plus + "New hustle" + (canAdd ? "" : " · Plus") + "</button></div>");
   }
   function newHustleSheet() {
-    openSheet(head("New hustle") + textField("hn", "Name", "", "e.g. Lawn Mowing", "autofocus") + textField("hi", "What do you sell?", "", "e.g. Mow a lawn") + moneyField("hp", "Price for one", "") +
+    openSheet(head("New hustle") + textField("hn", "Name", "", "e.g. Car Washing", "autofocus") + textField("hi", "What do you sell?", "", "e.g. Wash a car") + moneyField("hp", "Price for one", "") +
       '<div class="actions"><button class="btn btn-primary" data-act="save-hustle">Create hustle</button></div>');
   }
   function goalSheet() {
     var g = S.goal || {};
-    openSheet(head("Savings goal", "Your all-time profit counts toward it.") + textField("gname", "What are you saving for?", g.name || "", "e.g. AirPods", "autofocus") + moneyField("gtarget", "Goal amount", g.target ? g.target.toFixed(2) : "") +
+    openSheet(head("Savings goal", "Your all-time profit counts toward it.") + textField("gname", "What are you saving for?", g.name || "", "e.g. New bike", "autofocus") + moneyField("gtarget", "Goal amount", g.target ? g.target.toFixed(2) : "") +
       '<div class="actions"><button class="btn btn-primary" data-act="save-goal">Save goal</button>' + (S.goal ? '<button class="btn btn-danger" data-act="del-goal">Remove goal</button>' : "") + "</div>");
   }
   function helperSheet() {
@@ -1106,7 +1106,8 @@
     chartmode: function (d) { UI.chart = d.v; render(); },
     "auth-create": function () {
       var n = val("a-name").trim(), p = val("a-pw"), p2 = val("a-pw2");
-      if (!n) return toast("Enter your name");
+      if (!n) return toast("Pick a username");
+      if (!/^[A-Za-z0-9_.-]{3,24}$/.test(n)) return toast("Username: 3–24 letters, numbers, _ . or -");
       if (p.length < 6) return toast("Password needs at least 6 characters");
       if (p !== p2) return toast("Passwords don't match");
       var btn = document.getElementById("auth-go"); if (btn) { btn.disabled = true; btn.textContent = "Creating…"; }

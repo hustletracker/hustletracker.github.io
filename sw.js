@@ -1,6 +1,6 @@
 /* Hustle Tracker service worker: caches the app shell so it works offline.
  * Bump VERSION whenever you change any app file so phones get the update. */
-const VERSION = "ht-v1.2.0";
+const VERSION = "ht-v1.2.1";
 const SHELL = [
   "./", "./index.html", "./styles.css", "./app.js", "./config.js", "./manifest.webmanifest"
 ];
