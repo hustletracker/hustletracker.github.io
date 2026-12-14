@@ -1,0 +1,10 @@
+{
+  "name": "School Notes",
+  "short_name": "Notes",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f4f5f7",
+  "theme_color": "#0a7a4f",
+  "icons": [{ "src": "data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 512 512%22%3E%3Crect width=%22512%22 height=%22512%22 rx=%22112%22 fill=%22%230a7a4f%22/%3E%3Crect x=%22136%22 y=%22104%22 width=%22240%22 height=%22304%22 rx=%2228%22 fill=%22%23fff%22/%3E%3Crect x=%22176%22 y=%22168%22 width=%22160%22 height=%2224%22 rx=%2212%22 fill=%22%230a7a4f%22/%3E%3Crect x=%22176%22 y=%22228%22 width=%22160%22 height=%2224%22 rx=%2212%22 fill=%22%233ddc97%22/%3E%3Crect x=%22176%22 y=%22288%22 width=%22104%22 height=%2224%22 rx=%2212%22 fill=%22%233ddc97%22/%3E%3C/svg%3E", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}
