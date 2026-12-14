@@ -31,7 +31,7 @@ window.HT_CONFIG = {
   TRIAL_TEXT: "1 month free",
 
   // Free tier limits
-  FREE_LIMITS: { hustles: 1, products: 2, notes: 3 },
+  FREE_LIMITS: { hustles: 3, products: 2, notes: 3 },
 
   // Pro "Bring your own AI" coach. Each user pastes THEIR OWN key; it is kept
   // on their device and sent only to the provider they pick. Costs you $0.
@@ -64,5 +64,5 @@ window.HT_CONFIG = {
   SUPABASE_URL: "https://oxkyqnitreavokbuwurd.supabase.co",
   SUPABASE_KEY: "sb_publishable_laz37MCtQXsap1FARaHfLw_zsJVpaa1",
 
-  APP_VERSION: "1.4.2"
+  APP_VERSION: "1.4.3"
 };

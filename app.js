@@ -592,7 +592,7 @@
       return '<button class="row" data-act="' + (locked ? "plans" : act) + '" data-why="' + (f || "") + '"><div class="ic">' + icon + '</div><div class="main"><div class="t">' + title + '</div><div class="s">' + sub + "</div></div>" + (locked ? lockPill(f) : I.chev.replace("<svg", '<svg class="chev"')) + "</button>";
     }
     var out = '<main class="screen"><header class="top"><h1>More</h1>' + demoPill() + "</header>";
-    if (t !== "pro") out += '<button class="card hero" style="width:100%;text-align:left;background:var(--accent);color:var(--on-accent)" data-act="plans"><div style="font-size:13px;font-weight:700;opacity:.85">' + (t === "free" ? "HUSTLE PLUS & PRO" : "GO PRO") + '</div><div style="font-size:22px;font-weight:760;margin:4px 0">' + (t === "free" ? "Try " + C.TRIAL_TEXT : "Unlock AI Coach & insights") + '</div><div style="font-size:14px;opacity:.9">Charts, IOUs, savings goals, unlimited hustles' + (t === "plus" ? ", AI Coach, backups" : "") + "</div></button>";
+    if (t !== "pro") out += '<button class="card hero" style="width:100%;text-align:left;background:var(--accent);color:var(--on-accent)" data-act="plans"><div style="font-size:13px;font-weight:700;opacity:.85">' + (t === "free" ? "HUSTLE PLUS & PRO" : "GO PRO") + '</div><div style="font-size:22px;font-weight:760;margin:4px 0">' + (t === "free" ? "Try " + C.TRIAL_TEXT : "Unlock AI Coach & insights") + '</div><div style="font-size:14px;opacity:.9">Charts, IOUs, savings goals, unlimited hustles & items' + (t === "plus" ? ", AI Coach, backups" : "") + "</div></button>";
     out += '<h2 class="section-title">Tools</h2><div class="list">' +
       row("notes", I.note, "Notes", S.notes.length + " note" + (S.notes.length === 1 ? "" : "s") + " · restock lists, orders, ideas") +
       row("coach", I.spark, "AI Coach", "Bring your own AI — summaries, tips, clean-up", "ai") +
@@ -686,7 +686,7 @@
   }
   function hustlesSheet() {
     var list = S.hustles.map(function (h) { var st = stats(h); return '<button class="row" data-act="pick-hustle" data-id="' + h.id + '"><div class="ic' + (h.id === hustle().id ? " sale" : "") + '">' + (h.id === hustle().id ? I.check : I.sale) + '</div><div class="main"><div class="t">' + esc(h.name) + '</div><div class="s">' + h.products.length + " item(s) · profit " + money(st.profit) + "</div></div></button>"; }).join("");
-    var canAdd = has("multi");
+    var canAdd = has("multi") || S.hustles.length < C.FREE_LIMITS.hustles;
     openSheet(head("Your hustles") + '<div class="list">' + list + "</div>" + textField("rename", "Rename “" + esc(hustle().name) + "”", hustle().name, "") +
       '<div class="actions"><button class="btn btn-plain" data-act="rename-hustle">Save name</button><button class="btn btn-primary" data-act="' + (canAdd ? "new-hustle" : "plans") + '" data-why="multi">' + I.plus + "New hustle" + (canAdd ? "" : " · Plus") + "</button></div>");
   }
@@ -726,7 +726,7 @@
     var whyTxt = compTxt ? compTxt : why && NEED[why] ? '<div class="banner info">' + I.lock + "<span>That's a " + tierLabel(NEED[why]) + " feature. Try it free for a month.</span></div>" : "";
     openSheet(head("Choose your plan") + whyTxt +
       '<div class="seg plans-toggle" role="group" aria-label="Billing"><button data-act="billing" data-v="m" aria-pressed="' + !y + '">Monthly</button><button data-act="billing" data-v="y" aria-pressed="' + y + '">Yearly <span class="save">BEST VALUE</span></button></div>' +
-      '<div class="plan"><div class="ph"><span class="pn">Free</span><span class="pp num">' + S.currency + '0</span></div>' + li(["1 hustle, up to " + C.FREE_LIMITS.products + " items", "One-tap sales, expenses & stock", "Profit today, this week, all-time", "Break-even counter", "Up to " + C.FREE_LIMITS.notes + " notes"]) + (cur === "free" ? '<p class="fine" style="margin:0">Your current plan</p>' : "") + "</div>" +
+      '<div class="plan"><div class="ph"><span class="pn">Free</span><span class="pp num">' + S.currency + '0</span></div>' + li(["Up to " + C.FREE_LIMITS.hustles + " hustles, " + C.FREE_LIMITS.products + " items each", "One-tap sales, expenses & stock", "Profit today, this week, all-time", "Break-even counter", "Up to " + C.FREE_LIMITS.notes + " notes"]) + (cur === "free" ? '<p class="fine" style="margin:0">Your current plan</p>' : "") + "</div>" +
       '<div class="plan hot"><span class="ribbon">MOST POPULAR</span><div class="ph"><span class="pn">Plus</span>' + price("plus") + '</div><div class="pe">' + per("plus") + "</div>" + li(["Unlimited hustles & items", "Unlimited notes with checklists & templates", "Weekly & monthly profit charts", "Who owes me + prepaid orders", "Savings goal with progress", "Low-stock alerts", "Export to spreadsheet (CSV)"]) +
       '<button class="btn btn-primary btn-block" data-act="buy" data-t="plus">' + (cur === "plus" ? "Current plan" : "Start " + C.TRIAL_TEXT) + "</button></div>" +
       '<div class="plan"><div class="ph"><span class="pn">Pro</span>' + price("pro") + '</div><div class="pe">' + per("pro") + "</div>" + li(["Everything in Plus", "<b>AI Coach — bring your own AI</b> (free Gemini key works)", "AI writing help in your notes", "Best sellers & profit per item", "Price & break-even helper", "Backup & restore to a new phone", "Custom color themes"]) +
@@ -840,19 +840,43 @@
     rd.readAsText(file);
   }
 
-  // Import = merge. Adds hustles/entries/notes whose id isn't already in the account; never replaces or deletes.
+  // Import = merge. Adds hustles/entries/notes not already in the account; never replaces or deletes.
+  // A hustle in the file with the same name as one you have (e.g. "Soda selling") goes INTO that hustle,
+  // and items with the same name are matched, so your existing stock count stays the same.
   function mergeImport(j) {
     if (!j || j.app !== "hustle-tracker" || !j.data || !Array.isArray(j.data.hustles)) throw new Error("bad");
-    var d = j.data, add = { hustles: 0, entries: 0, notes: 0 };
+    var d = j.data, add = { hustles: 0, entries: 0, notes: 0, merged: 0 }, first = null;
     function ids(a) { var m = {}; a.forEach(function (x) { if (x && x.id != null) m[x.id] = 1; }); return m; }
-    var hid = ids(S.hustles), eid = ids(S.entries), nid = ids(S.notes), first = null;
-    d.hustles.forEach(function (h) { if (!h || h.id == null || !Array.isArray(h.products) || hid[h.id]) return; S.hustles.push(clone(h)); hid[h.id] = 1; add.hustles++; if (!first) first = h.id; });
-    (d.entries || []).forEach(function (e) {
-      if (!e || e.id == null || eid[e.id] || !hid[e.hustleId] || typeof e.amount !== "number" || typeof e.ts !== "number") return;
-      S.entries.push(clone(e)); eid[e.id] = 1; add.entries++;
+    function nm(x) { return String(x || "").trim().toLowerCase().replace(/\s+/g, " "); }
+    var eid = ids(S.entries), nid = ids(S.notes), hmap = {}, pmap = {}, adjust = [];
+    d.hustles.forEach(function (h) {
+      if (!h || h.id == null || !Array.isArray(h.products)) return;
+      var t = S.hustles.filter(function (x) { return x.id === h.id; })[0];
+      if (!t) {
+        var same = S.hustles.filter(function (x) { return nm(x.name) === nm(h.name); });
+        t = same.filter(function (x) { return x.id === S.activeHustle; })[0] || same[0];
+        if (t) add.merged++;
+      }
+      if (!t) { t = clone(h); S.hustles.push(t); add.hustles++; if (!first) first = t.id; hmap[h.id] = t.id; h.products.forEach(function (p) { pmap[p.id] = p.id; }); return; }
+      hmap[h.id] = t.id; if (!first) first = t.id;
+      h.products.forEach(function (p) {
+        var tp = t.products.filter(function (x) { return x.id === p.id; })[0] || t.products.filter(function (x) { return nm(x.name) === nm(p.name); })[0];
+        if (!tp) { tp = clone(p); t.products.push(tp); }
+        else if (tp.initial != null && tp.id !== p.id) adjust.push(tp);
+        pmap[p.id] = tp.id;
+      });
     });
+    var before = {}; adjust.forEach(function (p) { before[p.id] = stockOf(p); });
+    (d.entries || []).forEach(function (e) {
+      if (!e || e.id == null || eid[e.id] || !hmap[e.hustleId] || typeof e.amount !== "number" || typeof e.ts !== "number") return;
+      var c = clone(e); c.hustleId = hmap[e.hustleId]; if (c.productId != null && pmap[c.productId]) c.productId = pmap[c.productId];
+      S.entries.push(c); eid[e.id] = 1; add.entries++;
+    });
+    // Keep the stock count you already had (you counted it yourself), instead of adding the file's history on top.
+    adjust.forEach(function (p) { var now = stockOf(p); if (now != null && before[p.id] != null) p.initial = (p.initial || 0) - (now - before[p.id]); });
     (d.notes || []).forEach(function (n) { if (!n || n.id == null || nid[n.id]) return; S.notes.push(clone(n)); nid[n.id] = 1; add.notes++; });
-    if (first && (!S.activeHustle || !S.hustles.some(function (h) { return h.id === S.activeHustle; }))) S.activeHustle = first;
+    if (first && add.entries) S.activeHustle = first;
+    else if (first && (!S.activeHustle || !S.hustles.some(function (h) { return h.id === S.activeHustle; }))) S.activeHustle = first;
     if (add.hustles || add.entries) S.onboarded = true;
     return add;
   }
@@ -863,7 +887,7 @@
       try { add = mergeImport(JSON.parse(rd.result)); } catch (e) { toast("That file isn't a Hustle Tracker import or backup."); return; }
       if (!add.hustles && !add.entries && !add.notes) { toast("Nothing new — that file is already in your account."); return; }
       save(); closeSheet(); UI.tab = "home"; render();
-      toast("Imported " + (add.hustles ? add.hustles + " hustle" + (add.hustles > 1 ? "s" : "") + ", " : "") + add.entries + " entr" + (add.entries === 1 ? "y" : "ies") + (add.notes ? ", " + add.notes + " note" + (add.notes > 1 ? "s" : "") : ""));
+      toast("Imported " + (add.hustles ? add.hustles + " hustle" + (add.hustles > 1 ? "s" : "") + ", " : "") + (add.merged && !add.hustles ? "into your hustle: " : "") + add.entries + " entr" + (add.entries === 1 ? "y" : "ies") + (add.notes ? ", " + add.notes + " note" + (add.notes > 1 ? "s" : "") : ""));
     };
     rd.readAsText(file);
   }
@@ -1774,5 +1798,5 @@
     navigator.serviceWorker.addEventListener("controllerchange", function () { if (hadCtl && !reloaded) { reloaded = true; if (V.queue) V.queue.then(function () { location.reload(); }); else location.reload(); } });
     navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then(function (r) { r.update(); }).catch(function () {});
   }
-  window.__HT = { state: function () { return S; }, locked: locked, flush: function () { return V.queue; }, sync: function () { lastPull = 0; return syncNow().then(function () { return V.queue; }); }, status: function () { return { s: V.st.s, msg: V.st.msg, srv: V.srv, ver: V.ver, dirty: V.dirty, user: V.user, claim: !!V.needClaim }; } }; // for automated tests
+  window.__HT = { state: function () { return S; }, stockOf: stockOf, locked: locked, flush: function () { return V.queue; }, sync: function () { lastPull = 0; return syncNow().then(function () { return V.queue; }); }, status: function () { return { s: V.st.s, msg: V.st.msg, srv: V.srv, ver: V.ver, dirty: V.dirty, user: V.user, claim: !!V.needClaim }; } }; // for automated tests
 })();
