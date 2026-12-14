@@ -64,36 +64,61 @@
     };
   }
   var S;
-  /* ---------- Account + encryption ----------
-   * Each phone has one account. Everything is encrypted with AES-256-GCM using a
-   * key made from the user's password (PBKDF2-SHA256). The key lives only in
-   * memory while logged in; only the encrypted blob is ever saved. No servers.
-   * "Plain" mode (no login, unencrypted) is used only for ?demo= previews/tests. */
-  var VKEY = "ht:vault", PKEY = "ht:prefs", ITER = 310000;
+  /* ---------- Account + encryption + sync ----------
+   * Everything is encrypted on the device with AES-256-GCM. The key comes from
+   * the user's password (PBKDF2-SHA256, random salt) and never leaves memory.
+   * An encrypted copy is synced to Hustle Tracker's Supabase server so the user
+   * can log in on any device. The server only ever sees: the username, a separate
+   * login proof (PBKDF2 of the password with a different salt, bcrypt-hashed on
+   * the server), the public salt, and the encrypted blob. It can't decrypt it.
+   * "Plain" mode (no login, unencrypted, no sync) is used only for ?demo= previews/tests. */
+  var VKEY = "ht:vault", PKEY = "ht:prefs", LKEY = "ht:lastuser", ITER = 310000, AUTH_ITER = 100000;
   var plain = /[?&]demo=/.test(location.search) || sessionStorage.getItem("ht:plain") === "1";
   if (plain) sessionStorage.setItem("ht:plain", "1");
-  var V = { key: null, name: "", queue: Promise.resolve() };
+  function freshV() { return { key: null, name: "", user: null, auth: null, srv: false, ver: 0, dirty: false, base: null, baseRec: null, queue: Promise.resolve(), st: { s: "synced", at: 0, msg: "" } }; }
+  var V = freshV();
   var enc = new TextEncoder(), dec = new TextDecoder();
   function b64(u8) { var s = ""; u8 = new Uint8Array(u8); for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]); return btoa(s); }
   function unb64(s) { var b = atob(s), u = new Uint8Array(b.length); for (var i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; }
+  function hex(buf) { return Array.prototype.map.call(new Uint8Array(buf), function (x) { return ("0" + x.toString(16)).slice(-2); }).join(""); }
+  function clone(o) { return JSON.parse(JSON.stringify(o)); }
+  function same(x, y) { return JSON.stringify(x) === JSON.stringify(y); }
+  function normUser(u) { return String(u || "").trim().toLowerCase(); }
+  function validUser(u) { return /^[a-z0-9_.-]{3,24}$/.test(u); }
   function vault() { try { return JSON.parse(localStorage.getItem(VKEY) || "null"); } catch (e) { return null; } }
   function deriveKey(pw, salt, iter) {
     return crypto.subtle.importKey("raw", enc.encode(pw), "PBKDF2", false, ["deriveKey"]).then(function (k) {
       return crypto.subtle.deriveKey({ name: "PBKDF2", salt: salt, iterations: iter, hash: "SHA-256" }, k, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
     });
   }
-  function sealWith(key, salt, iter, name, obj) {
+  // Login proof sent to the server: a DIFFERENT derivation, so the server can never compute the encryption key.
+  function deriveAuth(pw, user) {
+    return crypto.subtle.importKey("raw", enc.encode(pw), "PBKDF2", false, ["deriveBits"]).then(function (k) {
+      return crypto.subtle.deriveBits({ name: "PBKDF2", salt: enc.encode("ht-auth:" + user), iterations: AUTH_ITER, hash: "SHA-256" }, k, 256);
+    }).then(hex);
+  }
+  function encObj(key, obj) {
     var iv = crypto.getRandomValues(new Uint8Array(12));
-    return crypto.subtle.encrypt({ name: "AES-GCM", iv: iv }, key, enc.encode(JSON.stringify(obj))).then(function (ct) {
-      localStorage.setItem(VKEY, JSON.stringify({ v: 1, name: name, salt: b64(salt), iter: iter, iv: b64(iv), ct: b64(ct) }));
+    return crypto.subtle.encrypt({ name: "AES-GCM", iv: iv }, key, enc.encode(JSON.stringify(obj))).then(function (ct) { return { iv: b64(iv), ct: b64(ct) }; });
+  }
+  function decObj(key, iv, ct) { return crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(iv) }, key, unb64(ct)).then(function (pt) { return JSON.parse(dec.decode(pt)); }); }
+  function writeVault(snap) {
+    return encObj(V.key, snap).then(function (e) {
+      var rec = { v: 2, name: V.name, user: V.user, salt: b64(V.salt), iter: V.iter, iv: e.iv, ct: e.ct, srv: !!V.srv, ver: V.ver || 0, dirty: !!V.dirty };
+      if (V.baseRec) { rec.biv = V.baseRec.iv; rec.bct = V.baseRec.ct; }
+      localStorage.setItem(VKEY, JSON.stringify(rec));
     });
   }
+  function persist() { var snap = clone(S); V.queue = V.queue.then(function () { return writeVault(snap); }).catch(function () { toast("Couldn't save — your phone storage may be full."); }); return V.queue; }
+  function setBase(obj) { V.base = obj; return encObj(V.key, obj).then(function (e) { V.baseRec = e; }); }
   function openVault(pw) {
     var vt = vault(); if (!vt) return Promise.reject(new Error("none"));
     var salt = unb64(vt.salt);
     return deriveKey(pw, salt, vt.iter).then(function (key) {
-      return crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(vt.iv) }, key, unb64(vt.ct)).then(function (pt) {
-        return { key: key, salt: salt, iter: vt.iter, data: JSON.parse(dec.decode(pt)) };
+      return decObj(key, vt.iv, vt.ct).then(function (data) {
+        var r = { key: key, salt: salt, iter: vt.iter, data: data, base: null };
+        if (!vt.biv) return r;
+        return decObj(key, vt.biv, vt.bct).then(function (b) { r.base = b; return r; }, function () { return r; });
       });
     });
   }
@@ -118,10 +143,116 @@
     }
     if (!V.key) return;
     savePrefs();
-    var snap = JSON.parse(JSON.stringify(S)), key = V.key, salt = V.salt, iter = V.iter, name = V.name;
-    V.queue = V.queue.then(function () { return sealWith(key, salt, iter, name, snap); })
-      .catch(function () { toast("Couldn't save — your phone storage may be full."); });
+    if (V.srv) V.dirty = true;
+    persist();
+    schedulePush();
   }
+
+  /* ---------- Server (Supabase RPC) ---------- */
+  function rpc(fn, args) {
+    if (!C.SUPABASE_URL) return Promise.reject(new Error("offline"));
+    var ctl = window.AbortController ? new AbortController() : null, t = ctl && setTimeout(function () { ctl.abort(); }, 20000);
+    return fetch(C.SUPABASE_URL.replace(/\/$/, "") + "/rest/v1/rpc/" + fn, {
+      method: "POST", headers: { apikey: C.SUPABASE_KEY, "Content-Type": "application/json" }, body: JSON.stringify(args), signal: ctl ? ctl.signal : undefined
+    }).then(function (r) {
+      if (t) clearTimeout(t);
+      if (!r.ok) { var er = new Error("offline"); er.http = r.status; throw er; }
+      return r.json();
+    }, function () { if (t) clearTimeout(t); throw new Error("offline"); });
+  }
+  // What goes to the server: the AI key and demo settings stay on this device only.
+  function serverForm(s) { var c = clone(s); c.ai = Object.assign({}, c.ai || {}, { keys: {} }); c.demo = defaults().demo; return c; }
+  function keepLocal(merged, local) { merged = clone(merged); merged.ai = Object.assign({}, merged.ai || {}, { keys: (local && local.ai && local.ai.keys) || {} }); merged.demo = (local && local.demo) || defaults().demo; return merged; }
+  // 3-way merge: base = last copy both sides agreed on.
+  function stampOf(x) { return (x && (x.updated || x.ts || x.at || x.created)) || 0; }
+  function mergeList(b, l, r) {
+    b = b || []; l = l || []; r = r || [];
+    var hasIds = l.concat(r).some(function (x) { return x && typeof x === "object" && x.id != null; });
+    if (!hasIds) return same(l, b) ? r : l;
+    function map(arr) { var m = {}; arr.forEach(function (x) { if (x && x.id != null) m[x.id] = x; }); return m; }
+    var bm = map(b), lm = map(l), rm = map(r), out = [], seen = {};
+    function pick(id) {
+      var bi = bm[id], li = lm[id], ri = rm[id];
+      if (bi && (!li || !ri)) return null;           // deleted on one side
+      if (li && !ri) return li; if (ri && !li) return ri; // added on one side
+      if (same(li, ri)) return li;
+      if (bi && same(li, bi)) return ri;
+      if (bi && same(ri, bi)) return li;
+      var win = stampOf(ri) > stampOf(li) ? ri : li;    // both changed: newer wins, ties -> this device
+      if (Array.isArray(li.products) || Array.isArray(ri.products)) { win = clone(win); win.products = mergeList(bi && bi.products, li.products, ri.products); }
+      return win;
+    }
+    l.concat(r).forEach(function (x) { if (!x || x.id == null || seen[x.id]) return; seen[x.id] = 1; var p = pick(x.id); if (p) out.push(p); });
+    return out;
+  }
+  function mergeState(b, l, r) {
+    b = b || {}; var out = {}, keys = {};
+    Object.keys(l || {}).concat(Object.keys(r || {})).forEach(function (k) { keys[k] = 1; });
+    Object.keys(keys).forEach(function (k) {
+      if (Array.isArray(l[k]) || Array.isArray(r[k])) out[k] = mergeList(b[k], l[k], r[k]);
+      else out[k] = same(l[k], b[k]) ? (k in r ? r[k] : l[k]) : (k in l ? l[k] : r[k]);
+    });
+    return out;
+  }
+  function setStatus(s, msg) { V.st = { s: s, at: Date.now(), msg: msg || "" }; if (UI.tab === "more" && !locked() && !document.getElementById("sheet-root")) render(); }
+  function syncText() {
+    var st = V.st;
+    if (!V.srv) return "Not saved online yet — tap to finish";
+    if (st.s === "pending") return "Saving…";
+    if (st.s === "offline") return "Offline — will sync later";
+    if (st.s === "error") return esc(st.msg || "Couldn't sync — tap to try again");
+    var sec = (Date.now() - (st.at || Date.now())) / 1000;
+    return "Synced · " + (sec < 60 ? "just now" : sec < 3600 ? Math.round(sec / 60) + " min ago" : Math.round(sec / 3600) + " h ago");
+  }
+  function schedulePush() { if (plain || !V.srv) return; clearTimeout(V.pt); V.st.s = "pending"; V.pt = setTimeout(syncNow, 1200); }
+  function applyRemote(remote, version) {
+    var local = S, merged = V.dirty ? mergeState(V.base ? V.base : {}, serverForm(local), remote) : remote;
+    merged = keepLocal(merged, local);
+    V.ver = version;
+    return setBase(remote).then(function () {
+      normalize(merged);
+      if (S.activeHustle && !S.hustles.some(function (h) { return h.id === S.activeHustle; })) S.activeHustle = S.hustles[0] ? S.hustles[0].id : null;
+      persist();
+      if (!UI.noteId) render();
+    });
+  }
+  function syncErr(err) {
+    if (err === "bad_login") setStatus("error", "Your password was changed on another device. Log out and log in again.");
+    else if (err === "locked") setStatus("error", "Too many wrong tries. Sync will try again in 15 minutes.");
+    else if (err === "too_big") setStatus("error", "Your data is too big to sync. Delete some old notes.");
+    else setStatus("error");
+  }
+  function doSync() {
+    if (!navigator.onLine) { setStatus("offline"); return Promise.resolve(); }
+    if (!V.dirty) {
+      return rpc("ht_get", { p_user: V.user, p_auth: V.auth }).then(function (g) {
+        if (!g || !g.ok) return syncErr(g && g.error);
+        var p = g.version > V.ver ? decObj(V.key, g.iv, g.ct).then(function (remote) { return applyRemote(remote, g.version); }) : Promise.resolve();
+        return p.then(function () { if (V.dirty) return doSync(); setStatus("synced"); });
+      });
+    }
+    var snap = serverForm(S);
+    return encObj(V.key, snap).then(function (e) { return rpc("ht_put", { p_user: V.user, p_auth: V.auth, p_iv: e.iv, p_ct: e.ct, p_version: V.ver }); }).then(function (res) {
+      if (res && res.ok) {
+        V.ver = res.version;
+        if (same(serverForm(S), snap)) V.dirty = false;
+        return setBase(snap).then(function () { persist(); if (V.dirty) return doSync(); setStatus("synced"); });
+      }
+      if (res && res.error === "conflict") return decObj(V.key, res.iv, res.ct).then(function (remote) { return applyRemote(remote, res.version); }).then(doSync);
+      syncErr(res && res.error);
+    });
+  }
+  function syncNow() {
+    if (plain || !V.key || !V.srv) return Promise.resolve();
+    clearTimeout(V.pt);
+    if (V.syncing) { V.again = true; return V.syncing; }
+    V.syncing = doSync().catch(function () { setStatus(navigator.onLine ? "error" : "offline"); }).then(function () {
+      V.syncing = null; if (V.again) { V.again = false; return syncNow(); }
+    });
+    return V.syncing;
+  }
+  var lastPull = 0;
+  function pullSoon() { if (plain || !V.srv || !V.key || UI.noteId) return; if (Date.now() - lastPull < 5000) return; lastPull = Date.now(); syncNow(); }
   var UI = { tab: "home", period: "today", chart: "week", onbStep: 0, coachBusy: false, proposal: null, yearly: true };
 
   /* ---------- Helpers ---------- */
@@ -254,8 +385,9 @@
   function render() {
     applyTheme();
     if (locked()) { app.innerHTML = authScreen(); return; }
-    if (!S.onboarded || !S.hustles.length) { app.innerHTML = onboarding(); return; }
-    var body = { home: homeScreen, log: logScreen, stock: stockScreen, more: moreScreen }[UI.tab]();
+    if (V.needClaim && !plain) { app.innerHTML = claimScreen(); return; }
+    if (!S.hustles.length && (!S.skipped || UI.onbStep === 1)) { app.innerHTML = onboarding(); return; }
+    var body = !S.hustles.length && UI.tab !== "more" ? noHustleScreen(UI.tab) : { home: homeScreen, log: logScreen, stock: stockScreen, more: moreScreen }[UI.tab]();
     app.innerHTML = body + tabbar();
   }
   function tabbar() {
@@ -269,22 +401,36 @@
   /* Onboarding */
   function logo() { var l = document.querySelector('link[rel="icon"]'); return '<img class="logo" src="' + (l ? l.getAttribute("href") : "") + '" alt="">'; }
   function pwField(name, label, ac) { return '<div class="field"><label for="f-' + name + '">' + label + '</label><input id="f-' + name + '" name="' + name + '" type="password" autocomplete="' + ac + '" autocapitalize="off" spellcheck="false"></div>'; }
+  function lockLine(t) { return '<p class="fine">' + I.lock.replace("<svg", '<svg style="width:14px;height:14px;vertical-align:-2px"') + " " + t + "</p>"; }
+  var USER_ATTRS = 'autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="24"';
   function authScreen() {
-    var vt = vault();
-    if (vt) {
-      return '<div class="onb auth">' + logo() + '<h1>Welcome back' + (vt.name ? ", " + esc(vt.name) : "") + '</h1><p>Log in to open your hustles.</p>' +
-        '<input type="text" name="username" autocomplete="username" value="' + esc(vt.name || "") + '" hidden>' +
+    var vt = vault(), last = localStorage.getItem(LKEY) || "";
+    var mode = UI.authMode || (vt || last ? "login" : "create");
+    if (mode === "login") {
+      var pre = vt ? (vt.user || vt.name || "") : last;
+      return '<div class="onb auth">' + logo() + "<h1>" + (pre ? "Welcome back" : "Log in") + "</h1><p>Log in to open your hustles on any device.</p>" +
+        textField("a-name", "Username", pre, "e.g. sunnyseller22", USER_ATTRS) +
         pwField("a-pw", "Password", "current-password") +
         '<button class="btn btn-primary btn-block" data-act="auth-login" id="auth-go">Log in</button>' +
         '<button class="link btn-block" data-act="auth-forgot" style="margin-top:10px">Forgot password?</button>' +
-        '<div class="spacer"></div><p class="fine">' + I.lock.replace("<svg", '<svg style="width:14px;height:14px;vertical-align:-2px"') + ' Your data is encrypted on this phone</p></div>';
+        '<button class="link btn-block" data-act="auth-mode" data-m="create" style="margin-top:6px">New here? Create an account</button>' +
+        '<div class="spacer"></div>' + lockLine("Encrypted on your device before it's saved") + "</div>";
     }
     return '<div class="onb auth">' + logo() + '<h1>Create your account</h1><p>Track sales, stock and profit for your side hustle.</p>' +
-      textField("a-name", "Username", "", "e.g. sunnyseller22", 'autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="24"') +
+      textField("a-name", "Username", "", "e.g. sunnyseller22", USER_ATTRS) +
       pwField("a-pw", "Password", "new-password") + pwField("a-pw2", "Confirm password", "new-password") +
-      '<p class="help" style="margin:-4px 2px 14px">At least 6 characters. Everything is encrypted with this password, so nobody else can read it — not even us. That also means we can\'t reset it, so don\'t forget it.</p>' +
+      '<p class="help" style="margin:-4px 2px 14px">At least 6 characters. Everything is encrypted with this password before it leaves your device, so nobody else can read it — not even us. That also means we can\'t reset it, so don\'t forget it.</p>' +
       '<button class="btn btn-primary btn-block" data-act="auth-create" id="auth-go">Create account</button>' +
-      '<div class="spacer"></div><p class="fine">' + I.lock.replace("<svg", '<svg style="width:14px;height:14px;vertical-align:-2px"') + ' AES-256 encryption · no servers · free to start</p></div>';
+      '<button class="link btn-block" data-act="auth-mode" data-m="login" style="margin-top:10px">Already have an account? Log in</button>' +
+      '<div class="spacer"></div>' + lockLine("AES-256 encryption · log in on any device · free to start") + "</div>";
+  }
+  function claimScreen() {
+    return '<div class="onb auth">' + logo() + "<h1>Pick a username</h1><p>To log in on other devices, your account needs a username." + (V.claimMsg ? " <b>" + esc(V.claimMsg) + "</b>" : "") + "</p>" +
+      textField("a-claim", "Username", V.claimTry || "", "e.g. sunnyseller22", USER_ATTRS) +
+      '<p class="help" style="margin:-4px 2px 14px">3–24 letters, numbers, _ . or -. Your password stays the same.</p>' +
+      '<button class="btn btn-primary btn-block" data-act="claim-save" id="auth-go">Save username</button>' +
+      '<button class="link btn-block" data-act="claim-later" style="margin-top:10px">Do this later</button>' +
+      '<div class="spacer"></div>' + lockLine("Your data stays encrypted") + "</div>";
   }
   function onboarding() {
     if (UI.onbStep === 0) {
@@ -293,6 +439,7 @@
         '<div class="row"><div class="ic">' + I.stock + '</div><div class="main"><div class="t">Stock that counts itself</div><div class="s">Every sale updates what\'s left</div></div></div>' +
         '<div class="row"><div class="ic">' + I.shield + '</div><div class="main"><div class="t">Private by design</div><div class="s">Encrypted with your password, kept on your phone</div></div></div></div>' +
         '<div class="spacer"></div><button class="btn btn-primary btn-block" data-act="onb-next">' + I.plus + 'Create a hustle</button>' +
+        '<button class="btn btn-plain btn-block" data-act="onb-skip" style="margin-top:10px">Skip for now</button>' +
         (plain ? "" : '<button class="link btn-block" data-act="logout" style="margin-top:6px">Log out</button>') + '</div>';
     }
     return '<div class="onb"><div class="steps"><i class="on"></i><i class="on"></i></div><h1>Create a hustle</h1><p>Just three things. You can change them later.</p>' +
@@ -338,6 +485,16 @@
     return out;
   }
   function stat(k, v, h) { return '<div class="stat"><div class="k">' + k + '</div><div class="v num">' + v + '</div><div class="h">' + h + "</div></div>"; }
+  function noHustleScreen(tab) {
+    var title = { home: "", log: "Log", stock: "Stock" }[tab] || "";
+    var out = '<main class="screen"><header class="top">' + (tab === "home" ? '<div><p class="eyebrow">' + new Date().toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" }) + "</p><h1>Hi" + (V.user || V.name ? " " + esc(V.user || V.name) : "") + "!</h1></div>" : "<h1>" + title + "</h1>") + demoPill() + "</header>";
+    out += '<div class="card center no-hustle" style="padding:22px"><div class="empty" style="padding:6px 0"><div class="art">' + (tab === "stock" ? I.stock : tab === "log" ? I.log : I.sale) + "</div><b>" +
+      (tab === "home" ? "No hustle yet" : "Create a hustle first") + "</b>" +
+      (tab === "home" ? "Make a hustle to start logging sales, stock and profit." : tab === "log" ? "Once you have a hustle, your sales and restocks show up here." : "Once you have a hustle, the items you sell and how many are left show up here.") +
+      '</div><button class="btn btn-primary btn-block" data-act="make-hustle">' + I.plus + "Create a hustle</button></div>";
+    if (tab === "home") out += '<h2 class="section-title">While you\'re here</h2><div class="list"><button class="row" data-act="notes"><div class="ic">' + I.note + '</div><div class="main"><div class="t">Notes</div><div class="s">' + S.notes.length + " note" + (S.notes.length === 1 ? "" : "s") + " · restock lists, ideas, prices</div></div>" + I.chev.replace("<svg", '<svg class="chev"') + "</button></div>";
+    return out + "</main>" + "";
+  }
   function emptyState(icon, t, s) { return '<div class="card empty"><div class="art">' + icon + "</div><b>" + t + "</b>" + s + "</div>"; }
   function entryRow(e) {
     var map = { sale: [I.sale, "Sold", "sale"], expense: [I.cart, "Spent", ""], used: [I.cup, "Used myself", ""], gift: [I.gift, "Gave away", ""] }[e.type];
@@ -428,13 +585,15 @@
     out += '<h2 class="section-title">Account</h2><div class="list">' +
       row("plans", I.star, "Plans", "You're on " + tierLabel(t) + (S.demo.on ? " (demo)" : "")) +
       row("license", I.key, "Enter license key", S.license && S.license.valid ? "Active · " + tierLabel(S.license.tier) : "Already subscribed? Unlock here") +
-      (plain ? "" : row("chpw", I.lock.replace(' stroke-width="2.5"', ""), "Change password", "Signed in as " + esc(V.name)) +
-        row("logout", I.back, "Log out", "Lock the app until you log in again")) + "</div>";
+      (plain ? "" : row("sync", I.upload, "Sync", syncText()) +
+        row("chpw", I.lock.replace(' stroke-width="2.5"', ""), "Change password", "Signed in as " + esc(V.user || V.name)) +
+        row("logout", I.back, "Log out", "Lock the app until you log in again") +
+        row("delacct", I.trash, "Delete account", "Remove your account from every device")) + "</div>";
     out += '<h2 class="section-title">Settings</h2><div class="list">' +
       row("appearance", I.palette, "Appearance", { system: "Match phone", light: "Light", dark: "Dark" }[S.theme] + (has("themes") ? " · custom colors" : "")) +
       row("currency", I.sale, "Currency", esc(S.currency)) +
       row("support", I.info, "Help & feedback", "Problem or idea? Email " + esc(C.SUPPORT_EMAIL)) +
-      row("about", I.shield, "Privacy & about", "Your data stays on your phone") +
+      row("about", I.shield, "Privacy & about", "Encrypted — only you can read it") +
       row("reset", I.trash, "Erase all data", "Start over from scratch") + "</div>";
     out += '<p class="fine" data-act="secret" style="padding:12px">Hustle Tracker v' + esc(C.APP_VERSION) + "</p></main>";
     return out;
@@ -604,14 +763,14 @@
       '<div class="actions"><button class="btn btn-primary" data-act="save-cur">Save</button></div>');
   }
   function aboutSheet() {
-    openSheet(head("Privacy & about") + '<div class="card" style="box-shadow:none;background:var(--surface-2)"><p style="margin-top:0"><b>Your data stays on your phone, encrypted.</b> Your account lives on this device. Before anything is saved, it\'s locked with AES-256 encryption using a key made from your password. Hustle Tracker has no servers, so nobody else can read it — not even us.</p>' +
-      "<p>The app only connects to the internet to: check your license key with Gumroad (just the key), and — only if you turn on AI Coach — send your hustle data to the AI company <i>you</i> pick, using <i>your</i> key.</p>" +
-      '<p>No ads. No trackers. We can\'t reset a forgotten password. If you clear your browser data or lose your phone, your data is gone — Pro members can back up to a file.</p>' +
+    openSheet(head("Privacy & about") + '<div class="card" style="box-shadow:none;background:var(--surface-2)"><p style="margin-top:0"><b>Only you can read your data.</b> Before anything is saved, it\'s locked on your device with AES-256 encryption using a key made from your password. An encrypted copy is stored on Hustle Tracker\'s server so you can log in on any device — but the server never gets your password or the key, so nobody but you can read it, not even us.</p>' +
+      "<p>Besides syncing your encrypted copy, the app only connects to the internet to: check your license key with Gumroad (just the key), and — only if you turn on AI Coach — send your hustle data to the AI company <i>you</i> pick, using <i>your</i> key.</p>" +
+      '<p>No ads. No trackers. Your AI key stays only on the device where you typed it. Forgotten passwords can\'t be reset — if you forget yours, your data can\'t be opened, so keep it somewhere safe.</p>' +
       '<p style="margin-bottom:0"><b>Questions or complaints?</b> Email <a href="mailto:' + esc(C.SUPPORT_EMAIL) + '?subject=Hustle%20Tracker">' + esc(C.SUPPORT_EMAIL) + '</a></p></div>' +
       '<p class="fine">Hustle Tracker v' + esc(C.APP_VERSION) + "</p>");
   }
   function resetSheet() {
-    openSheet(head("Erase all data?", "This deletes every hustle, sale and setting on this phone. It can't be undone.") +
+    openSheet(head("Erase all data?", "This deletes every hustle, sale and note in your account, on every device you're logged in to. Your account and license stay. It can't be undone.") +
       '<div class="actions"><button class="btn btn-plain" data-act="close">Keep my data</button><button class="btn btn-danger" data-act="reset-confirm">Erase everything</button></div>');
   }
   function backupSheet() {
@@ -1097,6 +1256,160 @@
   function addEntry(e) { e.id = uid(); e.hustleId = hustle().id; e.ts = e.ts || Date.now(); S.entries.push(e); save(); return e; }
   function removeEntry(id) { S.entries = S.entries.filter(function (e) { return e.id !== id; }); save(); }
   function popHero() { var el = document.getElementById("hero-num"); if (el) { el.classList.remove("pop"); void el.offsetWidth; el.classList.add("pop"); } }
+  /* ---------- Auth flows ---------- */
+  function busy(on, label) { var b = document.getElementById("auth-go"); if (b) { if (on) { b.dataset.t = b.textContent; b.disabled = true; b.textContent = label; } else { b.disabled = false; if (b.dataset.t) b.textContent = b.dataset.t; } } }
+  function fail(msg) { var e = new Error(msg); e.user = true; return e; }
+  function unsyncedOther(vt, u) {
+    if (!vt) return null;
+    var mine = vt.user ? vt.user === u : normUser(vt.name) === u;
+    return !mine && (!vt.srv || vt.dirty) ? (vt.user || vt.name || "another account") : null;
+  }
+  function startSession(o) {
+    V.key = o.key; V.salt = o.salt; V.iter = o.iter; V.user = o.user || null; V.name = o.name || o.user || ""; V.auth = o.auth || null;
+    V.srv = !!o.srv; V.ver = o.ver || 0; V.dirty = !!o.dirty; V.needClaim = false; V.claimMsg = ""; V.claimTry = "";
+    if (V.user) localStorage.setItem(LKEY, V.user);
+    UI.tab = "home"; UI.onbStep = 0; UI.authMode = null;
+  }
+  async function authCreate() {
+    var u = normUser(val("a-name")), p = val("a-pw"), p2 = val("a-pw2");
+    if (!u) return toast("Pick a username");
+    if (!validUser(u)) return toast("Username: 3–24 letters, numbers, _ . or -");
+    if (p.length < 6) return toast("Password needs at least 6 characters");
+    if (p !== p2) return toast("Passwords don't match");
+    var other = unsyncedOther(vault(), u);
+    if (other) return toast("This device has changes for " + other + " that aren't saved online yet. Log in as " + other + " first.");
+    if (!navigator.onLine) return toast("You need internet to create an account");
+    busy(true, "Creating…");
+    try {
+      var salt = crypto.getRandomValues(new Uint8Array(16)), old = null;
+      try { old = JSON.parse(localStorage.getItem(KEY) || "null"); } catch (e) {}
+      var key = await deriveKey(p, salt, ITER), auth = await deriveAuth(p, u);
+      var start = Object.assign(defaults(), old && old.hustles ? old : {}); start.demo = defaults().demo;
+      var snap = serverForm(start), e = await encObj(key, snap);
+      var res = await rpc("ht_create", { p_user: u, p_auth: auth, p_salt: b64(salt), p_iter: ITER, p_iv: e.iv, p_ct: e.ct });
+      if (!res || !res.ok) throw fail(res && res.error === "taken" ? "That username is taken" : "Couldn't create the account. Try again.");
+      normalize(start);
+      startSession({ key: key, salt: salt, iter: ITER, user: u, auth: auth, srv: true, ver: res.version });
+      await setBase(snap); await persist();
+      localStorage.removeItem(KEY); savePrefs(); setStatus("synced"); render(); toast("Account created"); recheckLicense();
+    } catch (err) {
+      busy(false); toast(err.user ? err.message : "You need internet to create an account");
+    }
+  }
+  async function authLogin() {
+    var u = normUser(val("a-name")), p = val("a-pw");
+    if (!u) return toast("Enter your username");
+    if (!p) return toast("Enter your password");
+    var vt = vault(), mine = vt && (vt.user ? vt.user === u : normUser(vt.name) === u);
+    busy(true, "Logging in…");
+    try {
+      if (mine && !vt.srv) {                         // account made before sync (v1.2.x): open locally, then move it online
+        var r0; try { r0 = await openVault(p); } catch (e) { throw fail("Wrong username or password"); }
+        normalize(r0.data);
+        startSession({ key: r0.key, salt: r0.salt, iter: r0.iter, name: vt.name, srv: false });
+        V.pendingPw = p; savePrefs(); render(); recheckLicense();
+        if (validUser(u)) migrate(u); else { V.needClaim = true; render(); }
+        return;
+      }
+      var other = unsyncedOther(vt, u);
+      if (other) throw fail("This device has changes for " + other + " that aren't saved online yet. Log in as " + other + " first.");
+      if (!validUser(u)) throw fail("Wrong username or password");
+      var sr, online = navigator.onLine;
+      if (online) { try { sr = await rpc("ht_salt", { p_user: u }); } catch (e) { online = false; } }
+      if (!online) {
+        if (!mine) throw fail("You need internet to log in on a new device");
+        var r1; try { r1 = await openVault(p); } catch (e) { throw fail("Wrong username or password"); }
+        normalize(r1.data);
+        startSession({ key: r1.key, salt: r1.salt, iter: r1.iter, user: u, auth: await deriveAuth(p, u), srv: true, ver: vt.ver, dirty: vt.dirty });
+        if (r1.base) V.base = r1.base, V.baseRec = { iv: vt.biv, ct: vt.bct };
+        savePrefs(); setStatus("offline"); render(); recheckLicense();
+        return;
+      }
+      if (!sr) throw fail("Wrong username or password");
+      var auth = await deriveAuth(p, u), g = await rpc("ht_get", { p_user: u, p_auth: auth });
+      if (!g || !g.ok) throw fail(g && g.error === "locked" ? "Too many tries. Wait 15 minutes and try again." : "Wrong username or password");
+      var salt = unb64(g.salt), key = await deriveKey(p, salt, g.iter), remote = await decObj(key, g.iv, g.ct);
+      var local = null, base = null;
+      if (mine) {                                     // this device has a cached copy: keep the AI key and any unsynced changes
+        try { local = await decObj(key, vt.iv, vt.ct); } catch (e) { try { local = (await openVault(p)).data; } catch (e2) { localStorage.setItem("ht:vault-old", JSON.stringify(vt)); } }
+        if (local && vt.biv) { try { base = await decObj(key, vt.biv, vt.bct); } catch (e) {} }
+      }
+      var dirty = !!(mine && vt.dirty && local);
+      var data = dirty ? mergeState(base || {}, serverForm(local), remote) : remote;
+      normalize(keepLocal(data, local));
+      startSession({ key: key, salt: salt, iter: g.iter, user: u, auth: auth, srv: true, ver: g.version, dirty: dirty });
+      await setBase(remote); await persist();
+      savePrefs(); setStatus("synced"); render(); recheckLicense();
+      if (dirty) syncNow();
+    } catch (err) {
+      busy(false);
+      var f = document.getElementById("f-a-pw"); if (f && err.user && /password/.test(err.message)) { f.value = ""; f.focus(); }
+      toast(err.user ? err.message : "Couldn't log in. Check your internet and try again.");
+    }
+  }
+  async function migrate(cand) {
+    if (plain || !V.key || V.srv || !V.pendingPw) return;
+    var u = cand || normUser(V.name);
+    if (!validUser(u)) { V.needClaim = true; V.claimMsg = ""; render(); return; }
+    if (!navigator.onLine) { V.needClaim = false; setStatus("offline"); render(); toast("You're offline — your account will move online when you're back"); return; }
+    busy(true, "Saving…");
+    try {
+      var auth = await deriveAuth(V.pendingPw, u), snap = serverForm(S), e = await encObj(V.key, snap);
+      var res = await rpc("ht_create", { p_user: u, p_auth: auth, p_salt: b64(V.salt), p_iter: V.iter, p_iv: e.iv, p_ct: e.ct });
+      if (!res || !res.ok) {
+        V.needClaim = true; V.claimTry = u;
+        V.claimMsg = res && res.error === "taken" ? "“" + u + "” is taken — pick another." : "Couldn't save it. Try again.";
+        render(); return;
+      }
+      V.user = u; V.name = u; V.auth = auth; V.srv = true; V.ver = res.version; V.dirty = false; V.needClaim = false; V.claimMsg = ""; V.pendingPw = null;
+      localStorage.setItem(LKEY, u);
+      await setBase(snap); await persist();
+      setStatus("synced"); render(); toast("Your account is saved online — log in anywhere as " + u);
+    } catch (err) {
+      V.needClaim = false; setStatus("offline"); render(); toast("Couldn't reach the server. Your data is safe on this device.");
+    }
+  }
+  async function changePassword(o, n1, n2) {
+    if (n1.length < 6) return toast("New password needs at least 6 characters");
+    if (n1 !== n2) return toast("New passwords don't match");
+    try {
+      if (!V.srv) {                                   // not online yet: re-encrypt locally only
+        await V.queue; await openVault(o).catch(function () { throw fail("Current password is wrong"); });
+        var s0 = crypto.getRandomValues(new Uint8Array(16)); V.key = await deriveKey(n1, s0, ITER); V.salt = s0; V.iter = ITER; V.pendingPw = n1;
+        await persist(); closeSheet(); toast("Password changed"); return;
+      }
+      var oldAuth = await deriveAuth(o, V.user);
+      if (oldAuth !== V.auth) throw fail("Current password is wrong");
+      if (!navigator.onLine) throw fail("You need internet to change your password");
+      await syncNow();
+      var salt = crypto.getRandomValues(new Uint8Array(16)), key = await deriveKey(n1, salt, ITER), auth = await deriveAuth(n1, V.user);
+      var snap = serverForm(S), e = await encObj(key, snap);
+      var res = await rpc("ht_chpw", { p_user: V.user, p_auth: oldAuth, p_new_auth: auth, p_salt: b64(salt), p_iter: ITER, p_iv: e.iv, p_ct: e.ct });
+      if (!res || !res.ok) throw fail(res && res.error === "locked" ? "Too many tries. Wait 15 minutes." : "Current password is wrong");
+      V.key = key; V.salt = salt; V.iter = ITER; V.auth = auth; V.ver = res.version; V.dirty = false;
+      await setBase(snap); await persist();
+      closeSheet(); setStatus("synced"); toast("Password changed");
+    } catch (err) { toast(err.user ? err.message : "Couldn't reach the server. Try again."); }
+  }
+  async function deleteAccount(pw) {
+    if (!pw) return toast("Type your password");
+    try {
+      if (V.srv) {
+        var auth = await deriveAuth(pw, V.user);
+        if (auth !== V.auth) throw fail("Wrong password");
+        if (!navigator.onLine) throw fail("You need internet to delete your account");
+        var res = await rpc("ht_delete", { p_user: V.user, p_auth: auth });
+        if (!res || !res.ok) throw fail("Wrong password");
+      } else {
+        await openVault(pw).catch(function () { throw fail("Wrong password"); });
+      }
+      clearTimeout(V.pt);
+      localStorage.removeItem(VKEY); localStorage.removeItem(LKEY); localStorage.removeItem(KEY);
+      V = freshV(); normalize({}); UI.authMode = "create"; UI.tab = "home"; closeSheet(); render(); toast("Account deleted");
+    } catch (err) { toast(err.user ? err.message : "Couldn't reach the server. Try again."); }
+  }
+
+  var NEEDS_HUSTLE = ["sold1", "sale", "save-sale", "expense", "save-expense", "used", "gift", "iou", "ious", "helper", "product", "save-product", "del-product", "rename-hustle", "hustles", "coach", "coach-task", "csv"];
   var secretTaps = 0, secretTimer;
 
   var A = {
@@ -1104,70 +1417,51 @@
     tab: function (d) { UI.tab = d.tab; closeSheet(); render(); window.scrollTo(0, 0); },
     period: function (d) { UI.period = d.v; render(); },
     chartmode: function (d) { UI.chart = d.v; render(); },
-    "auth-create": function () {
-      var n = val("a-name").trim(), p = val("a-pw"), p2 = val("a-pw2");
-      if (!n) return toast("Pick a username");
-      if (!/^[A-Za-z0-9_.-]{3,24}$/.test(n)) return toast("Username: 3–24 letters, numbers, _ . or -");
-      if (p.length < 6) return toast("Password needs at least 6 characters");
-      if (p !== p2) return toast("Passwords don't match");
-      var btn = document.getElementById("auth-go"); if (btn) { btn.disabled = true; btn.textContent = "Creating…"; }
-      var salt = crypto.getRandomValues(new Uint8Array(16)), old = null;
-      try { old = JSON.parse(localStorage.getItem(KEY) || "null"); } catch (e) {}
-      deriveKey(p, salt, ITER).then(function (key) {
-        normalize(old && old.hustles ? old : {});
-        if (S.demo) S.demo = defaults().demo;
-        V.key = key; V.salt = salt; V.iter = ITER; V.name = n;
-        return sealWith(key, salt, ITER, n, S);
-      }).then(function () { localStorage.removeItem(KEY); savePrefs(); UI.onbStep = 0; UI.tab = "home"; render(); toast("Account created"); recheckLicense(); })
-        .catch(function () { V.key = null; render(); toast("Couldn't create the account on this browser."); });
-    },
-    "auth-login": function () {
-      var p = val("a-pw"); if (!p) return toast("Enter your password");
-      var btn = document.getElementById("auth-go"); if (btn) { btn.disabled = true; btn.textContent = "Logging in…"; }
-      openVault(p).then(function (r) {
-        V.key = r.key; V.salt = r.salt; V.iter = r.iter; V.name = (vault() || {}).name || "";
-        normalize(r.data); savePrefs(); UI.tab = "home"; UI.onbStep = 0; render(); recheckLicense();
-      }).catch(function () {
-        if (btn) { btn.disabled = false; btn.textContent = "Log in"; }
-        var f = document.getElementById("f-a-pw"); if (f) { f.value = ""; f.focus(); }
-        toast("Wrong password. Try again.");
-      });
-    },
+    "auth-mode": function (d) { UI.authMode = d.m; render(); },
+    "auth-create": function () { authCreate(); },
+    "auth-login": function () { authLogin(); },
     "auth-forgot": function () {
-      openSheet(head("Forgot your password?", "Your data is encrypted with your password and never leaves this phone, so there's no way to reset it — that's what keeps it private.") +
-        '<p class="muted" style="font-size:14px">If you can\'t remember it, you can erase this account and start fresh. Your paid plan isn\'t lost: just paste your license key again.</p>' +
-        '<div class="actions"><button class="btn btn-plain" data-act="close">Keep trying</button><button class="btn btn-danger" data-act="auth-erase">Erase and start over</button></div>');
+      openSheet(head("Forgot your password?", "Your data is encrypted with your password before it's saved — even on our server — so nobody can reset it. That's what keeps it private.") +
+        '<p class="muted" style="font-size:14px">If you can\'t remember it, you can erase the copy on this device and start fresh. Your old account stays on the server, locked, and nobody can open it. Your paid plan isn\'t lost: just paste your license key again.</p>' +
+        '<div class="actions"><button class="btn btn-plain" data-act="close">Keep trying</button><button class="btn btn-danger" data-act="auth-erase">Erase this device\'s copy</button></div>');
     },
-    "auth-erase": function () { localStorage.removeItem(VKEY); localStorage.removeItem(KEY); V = { key: null, name: "", queue: Promise.resolve() }; normalize({}); closeSheet(); render(); toast("Account erased"); },
+    "auth-erase": function () { localStorage.removeItem(VKEY); localStorage.removeItem(KEY); localStorage.removeItem(LKEY); V = freshV(); normalize({}); UI.authMode = "create"; closeSheet(); render(); toast("Erased from this device"); },
     logout: function () {
       if (plain) return;
       if (UI.noteId) flushNote(false);
-      V.queue.then(function () { V.key = null; V.salt = null; normalize({}); V.name = (vault() || {}).name || ""; closeSheet(); UI.tab = "home"; UI.onbStep = 0; render(); toast("Logged out"); });
+      var p = V.srv && V.dirty && navigator.onLine ? Promise.race([syncNow(), new Promise(function (r) { setTimeout(r, 5000); })]) : Promise.resolve();
+      p.then(function () { return V.queue; }).then(function () {
+        var nm = V.user || V.name; V = freshV(); normalize({}); V.name = nm; closeSheet(); UI.tab = "home"; UI.onbStep = 0; UI.authMode = "login"; render(); toast("Logged out");
+      });
     },
+    sync: function () { if (!V.srv) { if (V.pendingPw) { V.needClaim = !validUser(normUser(V.name)); if (V.needClaim) render(); else migrate(); } else toast("Log out and log in again to finish saving online"); return; } if (!navigator.onLine) return toast("You're offline — it'll sync when you're back online"); setStatus("pending"); syncNow().then(function () { if (V.st.s === "synced") toast("Synced"); }); },
+    "claim-save": function () {
+      var u = normUser(val("a-claim"));
+      if (!validUser(u)) return toast("Username: 3–24 letters, numbers, _ . or -");
+      V.claimTry = u; migrate(u);
+    },
+    "claim-later": function () { V.needClaim = false; render(); toast("Your data is saved on this device. Finish from More > Sync."); },
     chpw: function () {
-      openSheet(head("Change password", "Your data gets re-encrypted with the new password.") +
+      openSheet(head("Change password", "Your data gets re-encrypted with the new password on every device you log in to.") +
         pwField("c-old", "Current password", "current-password") + pwField("c-new", "New password", "new-password") + pwField("c-new2", "Confirm new password", "new-password") +
         '<div class="actions"><button class="btn btn-plain" data-act="close">Cancel</button><button class="btn btn-primary" data-act="chpw-save">Save</button></div>');
     },
-    "chpw-save": function () {
-      var o = sheetVal("c-old"), n1 = sheetVal("c-new"), n2 = sheetVal("c-new2");
-      if (n1.length < 6) return toast("New password needs at least 6 characters");
-      if (n1 !== n2) return toast("New passwords don't match");
-      V.queue.then(function () { return openVault(o); }).then(function () {
-        var salt = crypto.getRandomValues(new Uint8Array(16));
-        return deriveKey(n1, salt, ITER).then(function (key) {
-          return sealWith(key, salt, ITER, V.name, S).then(function () { V.key = key; V.salt = salt; V.iter = ITER; });
-        });
-      }).then(function () { closeSheet(); toast("Password changed"); })
-        .catch(function () { toast("Current password is wrong"); });
+    "chpw-save": function () { changePassword(sheetVal("c-old"), sheetVal("c-new"), sheetVal("c-new2")); },
+    delacct: function () {
+      openSheet(head("Delete account?", "This deletes your account and all its data from our server and from this device. It can't be undone.") +
+        pwField("d-pw", "Type your password to confirm", "current-password") +
+        '<div class="actions"><button class="btn btn-plain" data-act="close">Keep my account</button><button class="btn btn-danger" data-act="delacct-confirm">Delete account</button></div>');
     },
+    "delacct-confirm": function () { deleteAccount(sheetVal("d-pw")); },
     "onb-next": function () { UI.onbStep = 1; render(); setTimeout(function () { var f = document.getElementById("f-o-name"); if (f) f.focus(); }, 50); },
     "onb-back": function () { UI.onbStep = 0; render(); },
+    "onb-skip": function () { S.skipped = true; save(); UI.onbStep = 0; UI.tab = "home"; render(); },
+    "make-hustle": function () { closeSheet(); UI.onbStep = 1; render(); setTimeout(function () { var f = document.getElementById("f-o-name"); if (f) f.focus(); }, 50); },
     "onb-done": function () {
       var n = val("o-name").trim(), it = val("o-item").trim(), pr = num(val("o-price"));
       if (!n || !it || !(pr > 0)) { toast(!n ? "Give your hustle a name" : !it ? "What do you sell?" : "Enter a price above 0"); return; }
       var h = { id: uid(), name: n, products: [{ id: uid(), name: it, price: r2(pr), initial: null, lowAt: 3 }] };
-      S.hustles = [h]; S.activeHustle = h.id; S.onboarded = true; save(); UI.tab = "home"; render();
+      S.hustles = [h]; S.activeHustle = h.id; S.onboarded = true; save(); UI.tab = "home"; UI.onbStep = 0; render();
       toast("You're set! Tap “Sold 1” when you make a sale.");
     },
     sold1: function () {
@@ -1238,7 +1532,7 @@
       var n = sheetVal("hn").trim(), it = sheetVal("hi").trim(), pr = num(sheetVal("hp"));
       if (!n || !it) { toast("Fill in the name and what you sell"); return; }
       var h = { id: uid(), name: n, products: [{ id: uid(), name: it, price: r2(pr), initial: null, lowAt: 3 }] };
-      S.hustles.push(h); S.activeHustle = h.id; save(); closeSheet(); UI.tab = "home"; render(); toast("New hustle created");
+      S.hustles.push(h); S.activeHustle = h.id; S.onboarded = true; save(); closeSheet(); UI.tab = "home"; render(); toast("New hustle created");
     },
     goal: function () { if (!has("goal")) return plansSheet("goal"); goalSheet(); },
     "save-goal": function () { var n = sheetVal("gname").trim(), t = num(sheetVal("gtarget")); if (!n || !(t > 0)) { toast("Add a name and an amount"); return; } S.goal = { name: n, target: r2(t) }; save(); closeSheet(); render(); toast("Goal saved"); },
@@ -1339,6 +1633,7 @@
   document.addEventListener("click", function (ev) {
     var el = ev.target.closest("[data-act]"); if (!el || el.disabled) return;
     var fn = A[el.dataset.act]; if (!fn) return;
+    if (!locked() && !S.hustles.length && NEEDS_HUSTLE.indexOf(el.dataset.act) >= 0) { ev.preventDefault(); toast("Create a hustle first"); A["make-hustle"](); return; }
     ev.preventDefault(); fn(el.dataset, el);
   });
   document.addEventListener("input", function (ev) {
@@ -1364,7 +1659,10 @@
     if (ev.key === "Enter" && /^a-/.test(ev.target.name || "")) { ev.preventDefault(); var g = document.getElementById("auth-go"); if (g && !g.disabled) g.click(); }
     if (ev.key === "Escape") closeSheet();
   });
-  window.addEventListener("online", recheckLicense);
+  window.addEventListener("online", function () { recheckLicense(); if (V.srv) syncNow(); else if (V.pendingPw && !V.needClaim) migrate(); });
+  window.addEventListener("offline", function () { if (V.srv) setStatus("offline"); });
+  window.addEventListener("focus", pullSoon);
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) pullSoon(); });
 
   /* ---------- Boot ---------- */
   load();
@@ -1377,5 +1675,5 @@
     navigator.serviceWorker.addEventListener("controllerchange", function () { if (hadCtl && !reloaded) { reloaded = true; if (V.queue) V.queue.then(function () { location.reload(); }); else location.reload(); } });
     navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then(function (r) { r.update(); }).catch(function () {});
   }
-  window.__HT = { state: function () { return S; }, locked: locked, flush: function () { return V.queue; } }; // for automated tests
+  window.__HT = { state: function () { return S; }, locked: locked, flush: function () { return V.queue; }, sync: function () { lastPull = 0; return syncNow().then(function () { return V.queue; }); }, status: function () { return { s: V.st.s, msg: V.st.msg, srv: V.srv, ver: V.ver, dirty: V.dirty, user: V.user, claim: !!V.needClaim }; } }; // for automated tests
 })();

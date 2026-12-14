@@ -2,9 +2,7 @@
  * Edit ONLY this file when you set up Gumroad. Everything else reads from here.
  *
  * The Gumroad URL and product ID below are the real "Hustle Tracker"
- * membership (created 13 Dec 2026). It is still an unpublished DRAFT on
- * Gumroad — publish it there before sharing the app, or the Upgrade buttons
- * lead to a page buyers can't use yet.
+ * membership (created 13 Dec 2026). It was published on Gumroad on 13 Dec 2026.
  */
 window.HT_CONFIG = {
   // Your Gumroad membership page (Hustle Tracker membership).
@@ -60,5 +58,11 @@ window.HT_CONFIG = {
   // Where customers email complaints, questions and feedback.
   SUPPORT_EMAIL: "hustletracker.help@gmail.com",
 
-  APP_VERSION: "1.2.2"
+  // Sync server (Supabase, free plan). Stores only encrypted data. The
+  // publishable key is meant to be public; the database only allows the
+  // ht_* functions, never direct table reads.
+  SUPABASE_URL: "https://oxkyqnitreavokbuwurd.supabase.co",
+  SUPABASE_KEY: "sb_publishable_laz37MCtQXsap1FARaHfLw_zsJVpaa1",
+
+  APP_VERSION: "1.3.0"
 };
