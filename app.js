@@ -795,7 +795,9 @@
   }
   function backupSheet() {
     openSheet(head("Backup & restore", "Save a backup file, then open it on your new phone to bring everything over. Your AI key is not included.") +
-      '<div class="actions"><button class="btn btn-primary" data-act="backup-dl">' + I.download + 'Download backup</button><label class="btn btn-plain" for="restore-file">' + I.upload + 'Restore from file</label><input id="restore-file" type="file" accept="application/json,.json" hidden></div>');
+      '<div class="actions"><button class="btn btn-primary" data-act="backup-dl">' + I.download + 'Download backup</button><label class="btn btn-plain" for="restore-file">' + I.upload + 'Restore from file</label><input id="restore-file" type="file" accept="application/json,.json" hidden></div>' +
+      '<h2 class="section-title" style="margin-top:18px">Import</h2><p class="help" style="margin-top:0">Add hustles from an import or backup file without replacing anything. Things you already have are kept, and importing the same file twice won\'t make copies.</p>' +
+      '<div class="actions"><label class="btn btn-plain" for="import-file">' + I.upload + 'Import file (keeps your data)</label><input id="import-file" type="file" accept="application/json,.json" hidden></div>');
   }
   function demoSheet() {
     openSheet(head("Demo / test mode", "Hidden preview switch for testing paid features. Not shown to normal users.") +
@@ -834,6 +836,34 @@
         S.ai = Object.assign(defaults().ai, S.ai);
         save(); closeSheet(); render(); toast("Backup restored");
       } catch (e) { toast("That file isn't a Hustle Tracker backup."); }
+    };
+    rd.readAsText(file);
+  }
+
+  // Import = merge. Adds hustles/entries/notes whose id isn't already in the account; never replaces or deletes.
+  function mergeImport(j) {
+    if (!j || j.app !== "hustle-tracker" || !j.data || !Array.isArray(j.data.hustles)) throw new Error("bad");
+    var d = j.data, add = { hustles: 0, entries: 0, notes: 0 };
+    function ids(a) { var m = {}; a.forEach(function (x) { if (x && x.id != null) m[x.id] = 1; }); return m; }
+    var hid = ids(S.hustles), eid = ids(S.entries), nid = ids(S.notes), first = null;
+    d.hustles.forEach(function (h) { if (!h || h.id == null || !Array.isArray(h.products) || hid[h.id]) return; S.hustles.push(clone(h)); hid[h.id] = 1; add.hustles++; if (!first) first = h.id; });
+    (d.entries || []).forEach(function (e) {
+      if (!e || e.id == null || eid[e.id] || !hid[e.hustleId] || typeof e.amount !== "number" || typeof e.ts !== "number") return;
+      S.entries.push(clone(e)); eid[e.id] = 1; add.entries++;
+    });
+    (d.notes || []).forEach(function (n) { if (!n || n.id == null || nid[n.id]) return; S.notes.push(clone(n)); nid[n.id] = 1; add.notes++; });
+    if (first && (!S.activeHustle || !S.hustles.some(function (h) { return h.id === S.activeHustle; }))) S.activeHustle = first;
+    if (add.hustles || add.entries) S.onboarded = true;
+    return add;
+  }
+  function importData(file) {
+    var rd = new FileReader();
+    rd.onload = function () {
+      var add;
+      try { add = mergeImport(JSON.parse(rd.result)); } catch (e) { toast("That file isn't a Hustle Tracker import or backup."); return; }
+      if (!add.hustles && !add.entries && !add.notes) { toast("Nothing new — that file is already in your account."); return; }
+      save(); closeSheet(); UI.tab = "home"; render();
+      toast("Imported " + (add.hustles ? add.hustles + " hustle" + (add.hustles > 1 ? "s" : "") + ", " : "") + add.entries + " entr" + (add.entries === 1 ? "y" : "ies") + (add.notes ? ", " + add.notes + " note" + (add.notes > 1 ? "s" : "") : ""));
     };
     rd.readAsText(file);
   }
@@ -1696,7 +1726,7 @@
   document.addEventListener("change", function (ev) { if (ev.target.id === "note-share") { var n = noteById(UI.noteId); if (n) { n.aiShare = ev.target.checked; save(); toast(n.aiShare ? "AI Coach can read this note" : "AI Coach won't read this note"); } } });
   window.addEventListener("pagehide", function () { if (UI.noteId) flushNote(false); });
   document.addEventListener("visibilitychange", function () { if (document.hidden && UI.noteId) flushNote(false); });
-  document.addEventListener("change", function (ev) { if (ev.target.id === "restore-file" && ev.target.files[0]) restoreData(ev.target.files[0]); });
+  document.addEventListener("change", function (ev) { if (ev.target.id === "restore-file" && ev.target.files[0]) restoreData(ev.target.files[0]); if (ev.target.id === "import-file" && ev.target.files[0]) { importData(ev.target.files[0]); ev.target.value = ""; } });
   function typing(t) { return t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)); }
   function focusNoteSearch() { var q = document.querySelector('#sheet-root [name="nsearch"]'); if (q) { q.focus(); q.select(); } }
   document.addEventListener("keydown", function (ev) {

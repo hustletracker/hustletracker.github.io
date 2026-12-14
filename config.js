@@ -64,5 +64,5 @@ window.HT_CONFIG = {
   SUPABASE_URL: "https://oxkyqnitreavokbuwurd.supabase.co",
   SUPABASE_KEY: "sb_publishable_laz37MCtQXsap1FARaHfLw_zsJVpaa1",
 
-  APP_VERSION: "1.4.0"
+  APP_VERSION: "1.4.1"
 };
