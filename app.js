@@ -161,8 +161,8 @@
     }, function () { if (t) clearTimeout(t); throw new Error("offline"); });
   }
   // What goes to the server: the AI key and demo settings stay on this device only.
-  function serverForm(s) { var c = clone(s); c.ai = Object.assign({}, c.ai || {}, { keys: {} }); c.demo = defaults().demo; return c; }
-  function keepLocal(merged, local) { merged = clone(merged); merged.ai = Object.assign({}, merged.ai || {}, { keys: (local && local.ai && local.ai.keys) || {} }); merged.demo = (local && local.demo) || defaults().demo; return merged; }
+  function serverForm(s) { var c = clone(s); c.ai = Object.assign({}, c.ai || {}, { keys: {} }); c.demo = defaults().demo; delete c.comp; return c; }
+  function keepLocal(merged, local) { merged = clone(merged); merged.ai = Object.assign({}, merged.ai || {}, { keys: (local && local.ai && local.ai.keys) || {} }); merged.demo = (local && local.demo) || defaults().demo; if (local && local.comp) merged.comp = local.comp; else delete merged.comp; return merged; }
   // 3-way merge: base = last copy both sides agreed on.
   function stampOf(x) { return (x && (x.updated || x.ts || x.at || x.created)) || 0; }
   function mergeList(b, l, r) {
@@ -193,6 +193,13 @@
       else out[k] = same(l[k], b[k]) ? (k in r ? r[k] : l[k]) : (k in l ? l[k] : r[k]);
     });
     return out;
+  }
+  // v1.4: the server can grant a complimentary plan. Field absent = server not migrated: leave as is.
+  function takeComp(res) {
+    if (!res || !Object.prototype.hasOwnProperty.call(res, "comp")) return;
+    var c = res.comp === "pro" || res.comp === "plus" ? res.comp : null;
+    if ((S.comp || null) === c) return;
+    S.comp = c; persist(); if (!document.getElementById("sheet-root")) render();
   }
   function setStatus(s, msg) { V.st = { s: s, at: Date.now(), msg: msg || "" }; if (UI.tab === "more" && !locked() && !document.getElementById("sheet-root")) render(); }
   function syncText() {
@@ -228,13 +235,13 @@
       return rpc("ht_get", { p_user: V.user, p_auth: V.auth }).then(function (g) {
         if (!g || !g.ok) return syncErr(g && g.error);
         var p = g.version > V.ver ? decObj(V.key, g.iv, g.ct).then(function (remote) { return applyRemote(remote, g.version); }) : Promise.resolve();
-        return p.then(function () { if (V.dirty) return doSync(); setStatus("synced"); });
+        return p.then(function () { takeComp(g); if (V.dirty) return doSync(); setStatus("synced"); });
       });
     }
     var snap = serverForm(S);
     return encObj(V.key, snap).then(function (e) { return rpc("ht_put", { p_user: V.user, p_auth: V.auth, p_iv: e.iv, p_ct: e.ct, p_version: V.ver }); }).then(function (res) {
       if (res && res.ok) {
-        V.ver = res.version;
+        V.ver = res.version; takeComp(res);
         if (same(serverForm(S), snap)) V.dirty = false;
         return setBase(snap).then(function () { persist(); if (V.dirty) return doSync(); setStatus("synced"); });
       }
@@ -282,7 +289,13 @@
   /* ---------- Tiers ---------- */
   var RANK = { free: 0, plus: 1, pro: 2 };
   var NEED = { charts: "plus", ious: "plus", goal: "plus", lowstock: "plus", csv: "plus", multi: "plus", insights: "pro", helper: "pro", backup: "pro", themes: "pro", ai: "pro", notes: "plus", noteai: "pro" };
+  function compTier() { return !plain && (S.comp === "pro" || S.comp === "plus") ? S.comp : null; }
   function licenseTier() {
+    var c = compTier(), lt = gumroadTier();
+    return c && RANK[c] >= RANK[lt] ? c : lt;
+  }
+  function isComp() { return !S.demo.on && !!compTier() && RANK[compTier()] >= RANK[gumroadTier()]; }
+  function gumroadTier() {
     var L = S.license; if (!L || !L.valid) return "free";
     if (Date.now() - (L.lastOkAt || 0) > C.OFFLINE_GRACE_DAYS * DAY) return "free";
     return L.tier || "plus";
@@ -349,14 +362,14 @@
   }
 
   /* ---------- Sheets ---------- */
-  function openSheet(html, full) {
+  function openSheet(html, full, cls) {
     closeSheet(true);
     var root = document.createElement("div"); root.id = "sheet-root";
-    root.innerHTML = '<div class="scrim" data-act="close"></div><div class="sheet' + (full ? " full" : "") + '" role="dialog" aria-modal="true">' + (full ? "" : '<div class="grabber"></div>') + html + "</div>";
+    root.innerHTML = '<div class="scrim" data-act="close"></div><div class="sheet' + (full ? " full" : "") + (cls ? " " + cls : "") + '" role="dialog" aria-modal="true">' + (full ? "" : '<div class="grabber"></div>') + html + "</div>";
     document.body.appendChild(root);
     var f = root.querySelector("[autofocus]"); if (f) setTimeout(function () { f.focus(); }, 280);
   }
-  function closeSheet(silent) { if (UI.noteId) flushNote(true); var r = document.getElementById("sheet-root"); if (r) r.remove(); if (!silent) UI.proposal = null; }
+  function closeSheet(silent) { if (UI.noteId) flushNote(true); var r = document.getElementById("sheet-root"), wasNotes = r && r.querySelector(".notes2"); if (r) r.remove(); if (!silent) UI.proposal = null; if (wasNotes && !silent && !locked()) render(); }
   function sheetVal(name) { var el = document.querySelector('#sheet-root [name="' + name + '"]'); return el ? el.value : ""; }
   function head(title, lead) { return '<div class="sheet-head"><h3>' + esc(title) + '</h3><button class="icon-btn" data-act="close" aria-label="Close">' + I.close + "</button></div>" + (lead ? '<p class="lead">' + lead + "</p>" : ""); }
   function moneyField(name, label, val, help) { return '<div class="field"><label for="f-' + name + '">' + label + '</label><div class="money"><span>' + esc(S.currency) + '</span><input id="f-' + name + '" name="' + name + '" inputmode="decimal" value="' + esc(val) + '" placeholder="0.00"></div>' + (help ? '<p class="help">' + help + "</p>" : "") + "</div>"; }
@@ -390,13 +403,17 @@
     var body = !S.hustles.length && UI.tab !== "more" ? noHustleScreen(UI.tab) : { home: homeScreen, log: logScreen, stock: stockScreen, more: moreScreen }[UI.tab]();
     app.innerHTML = body + tabbar();
   }
+  var wq = window.matchMedia("(min-width: 900px)");
+  function wide() { return wq.matches; }
   function tabbar() {
-    var tabs = [["home", "Home", I.home], ["log", "Log", I.log], ["stock", "Stock", I.stock], ["more", "More", I.more]];
-    return '<nav class="tabbar" aria-label="Main">' + tabs.map(function (t) {
+    var tabs = [["home", "Home", I.home], ["log", "Log", I.log], ["stock", "Stock", I.stock], ["notes", "Notes", I.note], ["more", "More", I.more]];
+    var notesOpen = !!document.getElementById("notes-list");
+    return '<nav class="tabbar" aria-label="Main"><div class="nav-brand desk-only">' + logo() + "<b>Hustle Tracker</b></div>" + tabs.map(function (t) {
+      if (t[0] === "notes") return '<button class="desk-only" data-act="notes"' + (notesOpen ? ' aria-current="page"' : "") + ">" + t[2] + "<span>" + t[1] + '</span><kbd class="kb">Ctrl K</kbd></button>';
       return '<button data-act="tab" data-tab="' + t[0] + '"' + (UI.tab === t[0] ? ' aria-current="page"' : "") + ">" + t[2] + "<span>" + t[1] + "</span></button>";
-    }).join("") + "</nav>";
+    }).join("") + '<div class="nav-foot desk-only">' + (plain ? "" : '<div class="who">' + esc(V.user || V.name || "") + "</div>") + '<div class="tierline">' + tierLabel(tier()) + (isComp() ? " · complimentary" : "") + "</div></div></nav>";
   }
-  function demoPill() { return S.demo.on ? '<span class="pill demo">DEMO · ' + tierLabel(S.demo.tier) + "</span>" : (tier() !== "free" ? '<span class="pill">' + tierLabel(tier()) + "</span>" : ""); }
+  function demoPill() { return S.demo.on ? '<span class="pill demo">DEMO · ' + tierLabel(S.demo.tier) + "</span>" : (tier() !== "free" ? '<span class="pill"' + (isComp() ? ' title="Complimentary"' : "") + ">" + tierLabel(tier()) + "</span>" : ""); }
 
   /* Onboarding */
   function logo() { var l = document.querySelector('link[rel="icon"]'); return '<img class="logo" src="' + (l ? l.getAttribute("href") : "") + '" alt="">'; }
@@ -455,16 +472,17 @@
     var h = hustle(), from = UI.period === "today" ? startOfDay() : UI.period === "week" ? startOfWeek() : 0;
     var st = stats(h, from), all = stats(h), left = itemsLeft(h), be = breakEven(h), p0 = h.products[0];
     var label = { today: "Profit today", week: "Profit this week", all: "Profit all-time" }[UI.period];
-    var out = '<main class="screen"><header class="top"><div><p class="eyebrow">' + new Date().toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" }) + "</p>" +
+    var out = '<main class="screen home"><header class="top"><div><p class="eyebrow">' + new Date().toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" }) + "</p>" +
       '<button class="hustle-switch" data-act="hustles">' + esc(h.name) + I.down + "</button></div>" + demoPill() + "</header>";
     if (has("lowstock")) lowStock(h).forEach(function (p) { var s = stockOf(p); out += '<div class="banner">' + I.alert + "<span>" + (s <= 0 ? "Out of " + esc(p.name) + "." : "Low on " + esc(p.name) + " — " + s + " left.") + " Time to restock?</span></div>"; });
-    out += '<section class="card hero"><div class="label">' + label + '</div><div class="big num ' + (st.profit < 0 ? "neg" : "") + '" id="hero-num">' + money(st.profit) + "</div>" +
+    out += '<div class="dash"><section class="card hero"><div class="label">' + label + '</div><div class="big num ' + (st.profit < 0 ? "neg" : "") + '" id="hero-num">' + money(st.profit) + "</div>" +
       '<div class="sub">' + st.sold + " sold · " + money(st.inn) + " in · " + money(st.out) + " spent</div>" +
       '<div class="seg" role="group" aria-label="Period">' + [["today", "Today"], ["week", "Week"], ["all", "All-time"]].map(function (x) { return '<button data-act="period" data-v="' + x[0] + '" aria-pressed="' + (UI.period === x[0]) + '">' + x[1] + "</button>"; }).join("") + "</div></section>";
-    out += '<div class="grid2">' +
+    out += '<div class="grid2 stats">' +
       stat("Money in", money(all.inn), "all-time") + stat("Money spent", money(all.out), "all-time") +
       stat("Items left", left == null ? "—" : Math.max(0, left), left == null ? '<button class="link" style="min-height:0;padding:0" data-act="tab" data-tab="stock">Set your count</button>' : "in stock") +
       stat("Break even", be === 0 ? "Done" : be == null ? "—" : be + " more", be === 0 ? (all.inn > 0 ? "You're in profit" : "Nothing spent yet") : "sales at " + (p0 ? money(p0.price) : "") ) + "</div>";
+    out += '</div><div class="dash-cols"><div class="col-a">';
     // Plus: goal + IOUs + chart
     if (has("goal") && S.goal) {
       var g = S.goal, pr = Math.max(0, allProfit()), pct = Math.min(100, g.target ? pr / g.target * 100 : 0);
@@ -478,9 +496,9 @@
     else out += '<button class="card" style="width:100%;text-align:left" data-act="plans" data-why="charts"><div style="display:flex;justify-content:space-between;align-items:center"><h2 class="mt0" style="margin:0">Weekly & monthly charts</h2>' + lockPill("charts") + '</div><p class="muted" style="margin:8px 0 0;font-size:14px">See which days you sell the most, plus savings goals and who owes you.</p></button>';
     if (has("ai")) out += '<button class="card" style="width:100%;text-align:left" data-act="coach"><div style="display:flex;gap:12px;align-items:center"><div class="ic" style="width:40px;height:40px;border-radius:12px;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent)">' + I.spark + '</div><div><b>AI Coach</b><div class="muted" style="font-size:13px">Weekly summary, price tips and log clean-up</div></div></div></button>';
     // Recent
-    var rec = entriesOf(h).slice().sort(function (a, b) { return b.ts - a.ts; }).slice(0, 5);
-    out += '<h2 class="section-title">Recent</h2>' + (rec.length ? '<div class="list">' + rec.map(entryRow).join("") + "</div>" : emptyState(I.sale, "No sales yet", "Tap “Sold 1” below when you make your first sale."));
-    out += "</main>";
+    var rec = entriesOf(h).slice().sort(function (a, b) { return b.ts - a.ts; }).slice(0, wide() ? 10 : 5);
+    out += '</div><div class="col-b"><h2 class="section-title">Recent</h2>' + (rec.length ? '<div class="list">' + rec.map(entryRow).join("") + "</div>" : emptyState(I.sale, "No sales yet", wide() ? "Click “Sold 1” when you make your first sale." : "Tap “Sold 1” below when you make your first sale."));
+    out += "</div></div></main>";
     if (p0) out += '<div class="dock"><button class="btn btn-primary" data-act="sold1">' + I.plus + "Sold 1 " + esc(p0.name) + " · " + money(p0.price) + '</button><div class="hint">Different amount? <button class="link" style="min-height:28px;font-size:12px" data-act="sale">Custom sale</button></div></div>';
     return out;
   }
@@ -546,7 +564,7 @@
   /* Stock */
   function stockScreen() {
     var h = hustle();
-    var out = '<main class="screen"><header class="top"><h1>Stock</h1>' + demoPill() + "</header>";
+    var out = '<main class="screen"><header class="top"><h1>Stock</h1>' + demoPill() + '</header><div class="pgrid">';
     h.products.forEach(function (p) {
       var s = stockOf(p), low = p.lowAt == null ? 3 : p.lowAt, peak = Math.max(12, s || 0);
       var isLow = s != null && s <= low;
@@ -554,6 +572,7 @@
         (s != null ? '<div class="bar' + (isLow ? " low" : "") + '"><i style="width:' + Math.max(0, Math.min(100, s / peak * 100)).toFixed(0) + '%"></i></div>' : "") +
         '<div class="product-actions"><button class="btn btn-tonal" data-act="expense" data-p="' + p.id + '">' + I.plus + "Restock</button><button class=\"btn btn-plain\" data-act=\"product\" data-id=\"" + p.id + '">' + (s == null ? "Set count" : "Edit") + "</button></div></section>";
     });
+    out += "</div>";
     var canAdd = has("multi") || h.products.length < C.FREE_LIMITS.products;
     out += '<button class="btn btn-plain btn-block" data-act="' + (canAdd ? "product" : "plans") + '" data-why="multi" style="margin-bottom:8px">' + I.plus + "Add an item" + (canAdd ? "" : " " + lockPill("multi")) + "</button>";
     out += '<h2 class="section-title">Best sellers & profit per item</h2>';
@@ -583,7 +602,7 @@
       row("csv", I.download, "Export to spreadsheet", "Download a CSV file", "csv") +
       row("backup", I.upload, "Backup & restore", "Move your data to a new phone", "backup") + "</div>";
     out += '<h2 class="section-title">Account</h2><div class="list">' +
-      row("plans", I.star, "Plans", "You're on " + tierLabel(t) + (S.demo.on ? " (demo)" : "")) +
+      row("plans", I.star, "Plans", "You're on " + tierLabel(t) + (S.demo.on ? " (demo)" : isComp() ? " · complimentary" : "")) +
       row("license", I.key, "Enter license key", S.license && S.license.valid ? "Active · " + tierLabel(S.license.tier) : "Already subscribed? Unlock here") +
       (plain ? "" : row("sync", I.upload, "Sync", syncText()) +
         row("chpw", I.lock.replace(' stroke-width="2.5"', ""), "Change password", "Signed in as " + esc(V.user || V.name)) +
@@ -703,7 +722,8 @@
     function per(t) { return y ? money(P[t].yearly / 12) + "/mo · save " + Math.round((1 - P[t].yearly / (P[t].monthly * 12)) * 100) + "%" : "billed monthly"; }
     function li(arr) { return "<ul>" + arr.map(function (x) { return "<li>" + I.check + "<span>" + x + "</span></li>"; }).join("") + "</ul>"; }
     var cur = tier();
-    var whyTxt = why && NEED[why] ? '<div class="banner info">' + I.lock + "<span>That's a " + tierLabel(NEED[why]) + " feature. Try it free for a month.</span></div>" : "";
+    var compTxt = isComp() ? '<div class="banner info comp-banner">' + I.star + "<span><b>" + tierLabel(cur) + " · complimentary</b> — your account has " + tierLabel(cur) + " for free. No license key needed.</span></div>" : "";
+    var whyTxt = compTxt ? compTxt : why && NEED[why] ? '<div class="banner info">' + I.lock + "<span>That's a " + tierLabel(NEED[why]) + " feature. Try it free for a month.</span></div>" : "";
     openSheet(head("Choose your plan") + whyTxt +
       '<div class="seg plans-toggle" role="group" aria-label="Billing"><button data-act="billing" data-v="m" aria-pressed="' + !y + '">Monthly</button><button data-act="billing" data-v="y" aria-pressed="' + y + '">Yearly <span class="save">BEST VALUE</span></button></div>' +
       '<div class="plan"><div class="ph"><span class="pn">Free</span><span class="pp num">' + S.currency + '0</span></div>' + li(["1 hustle, up to " + C.FREE_LIMITS.products + " items", "One-tap sales, expenses & stock", "Profit today, this week, all-time", "Break-even counter", "Up to " + C.FREE_LIMITS.notes + " notes"]) + (cur === "free" ? '<p class="fine" style="margin:0">Your current plan</p>' : "") + "</div>" +
@@ -1111,11 +1131,12 @@
     if (!list.length) return '<p class="muted center" style="padding:18px 0">No notes match “' + esc(q) + "”.</p>";
     return '<div class="list">' + list.map(function (n) {
       var h = n.hustleId && S.hustles.find(function (x) { return x.id === n.hustleId; });
-      return '<button class="row note-row" data-act="note-open" data-id="' + n.id + '"><div class="ic' + (n.pinned ? " sale" : "") + '">' + (n.pinned ? I.pin : I.note) + '</div><div class="main"><div class="t">' + esc(n.title || "Untitled") + '</div><div class="s note-prev">' + esc(notePreview(n)) + '</div><div class="s">' + esc(when(n.updated)) + (h ? " · " + esc(h.name) : "") + (n.aiShare && has("noteai") ? " · AI can read" : "") + "</div></div></button>";
+      return '<button class="row note-row" data-act="note-open" data-id="' + n.id + '"' + (n.id === UI.noteSel ? ' aria-current="true"' : "") + '><div class="ic' + (n.pinned ? " sale" : "") + '">' + (n.pinned ? I.pin : I.note) + '</div><div class="main"><div class="t">' + esc(n.title || "Untitled") + '</div><div class="s note-prev">' + esc(notePreview(n)) + '</div><div class="s">' + esc(when(n.updated)) + (h ? " · " + esc(h.name) : "") + (n.aiShare && has("noteai") ? " · AI can read" : "") + "</div></div></button>";
     }).join("") + "</div>";
   }
   function notesSheet() {
-    UI.noteId = null;
+    if (wide()) return notesDesk(null);
+    UI.noteId = null; UI.noteSel = null;
     var limitTxt = has("notes") ? "" : '<p class="fine" style="text-align:left;margin:0 4px 10px">' + S.notes.length + " of " + C.FREE_LIMITS.notes + ' free notes used · <button class="link" style="min-height:0;padding:0;font-size:12px" data-act="plans" data-why="notes">Unlimited with Plus</button></p>';
     openSheet(head("Notes") +
       '<div class="search"><span>' + I.search + '</span><input name="nsearch" type="search" placeholder="Search notes" autocomplete="off" value="' + esc(UI.noteQ || "") + '"></div>' + limitTxt +
@@ -1134,12 +1155,35 @@
     var n = { id: uid(), title: tp.title, body: tp.body, pinned: false, hustleId: null, aiShare: false, created: now, updated: now };
     S.notes.push(n); save(); noteEditor(n.id, !tp.title);
   }
+  function notesListPane() {
+    var limitTxt = has("notes") ? "" : '<p class="fine" style="text-align:left;margin:0 4px 10px">' + S.notes.length + " of " + C.FREE_LIMITS.notes + ' free notes used · <button class="link" style="min-height:0;padding:0;font-size:12px" data-act="plans" data-why="notes">Unlimited with Plus</button></p>';
+    return '<aside class="n-list"><div class="sheet-head"><h3>Notes</h3><button class="btn btn-primary n-new" data-act="note-new">' + I.plus + "New note</button></div>" +
+      '<div class="search"><span>' + I.search + '</span><input name="nsearch" type="search" placeholder="Search notes  ( / )" autocomplete="off" value="' + esc(UI.noteQ || "") + '"></div>' + limitTxt +
+      '<div id="notes-list">' + notesListHTML(UI.noteQ) + "</div>" +
+      (S.notes.length && has("csv") ? '<button class="link btn-block" data-act="notes-dl">Download all notes (.txt)</button>' : "") + "</aside>";
+  }
+  // Desktop: one dialog with the list on the left and the editor on the right.
+  function notesDesk(id, focusTitle) {
+    var n = id && noteById(id);
+    closeSheet(true); UI.noteAI = null; UI.noteSel = n ? n.id : null;
+    var right = n ? noteEdHTML(n, focusTitle, true) : '<div class="n-empty">' + emptyState(I.note, S.notes.length ? "Pick a note" : "No notes yet", S.notes.length ? "Choose a note on the left, or make a new one." : "Jot down restock lists, customer orders, prices and ideas.") + "</div>";
+    openSheet('<div class="notes2">' + notesListPane() + '<section class="n-ed">' + right + '<button class="icon-btn n-close" data-act="close" aria-label="Close notes">' + I.close + "</button></section></div>", true, "wide");
+    if (n) { UI.noteId = n.id; try { document.execCommand("defaultParagraphSeparator", false, "p"); } catch (e) {} }
+    else UI.noteId = null;
+    if (app.querySelector(".tabbar")) render();
+  }
   function noteEditor(id, focusTitle) {
+    if (wide()) return notesDesk(id, focusTitle);
     var n = noteById(id); if (!n) return notesSheet();
     closeSheet(true); UI.noteAI = null;
+    openSheet(noteEdHTML(n, focusTitle, false), true);
+    UI.noteId = id;
+    try { document.execCommand("defaultParagraphSeparator", false, "p"); } catch (e) {}
+  }
+  function noteEdHTML(n, focusTitle, desk) {
     var hopts = [["", "General"]].concat(S.hustles.map(function (h) { return [h.id, h.name]; }));
     var aiOn = has("noteai");
-    openSheet('<div class="note-ed"><div class="sheet-head"><button class="icon-btn" data-act="notes" aria-label="Back to notes">' + I.back + '</button><div style="display:flex;gap:8px"><button class="icon-btn' + (n.pinned ? " on" : "") + '" data-act="note-pin" aria-label="' + (n.pinned ? "Unpin" : "Pin") + '" aria-pressed="' + !!n.pinned + '">' + I.pin + '</button><button class="icon-btn" data-act="note-del" aria-label="Delete note">' + I.trash + "</button></div></div>" +
+    return ('<div class="note-ed"><div class="sheet-head">' + (desk ? '<span></span>' : '<button class="icon-btn" data-act="notes" aria-label="Back to notes">' + I.back + "</button>") + '<div style="display:flex;gap:8px"><button class="icon-btn' + (n.pinned ? " on" : "") + '" data-act="note-pin" aria-label="' + (n.pinned ? "Unpin" : "Pin") + '" aria-pressed="' + !!n.pinned + '">' + I.pin + '</button><button class="icon-btn" data-act="note-del" aria-label="Delete note">' + I.trash + "</button></div></div>" +
       '<input class="note-title" name="ntitle" placeholder="Title" value="' + esc(n.title) + '" autocomplete="off"' + (focusTitle ? " autofocus" : "") + ">" +
       '<div class="note-meta"><span class="muted" id="note-saved">Saved · ' + esc(when(n.updated)) + "</span></div>" +
       (S.hustles.length > 1 ? '<div class="note-hustle">' + chips("nhustle", hopts, n.hustleId || "") + "</div>" : "") +
@@ -1148,9 +1192,7 @@
       '<div id="note-ai"></div>' +
       '<div class="note-toolbar" role="toolbar" aria-label="Formatting">' +
       '<button data-fmt="h" aria-label="Heading">' + I.heading + '</button><button data-fmt="b" aria-label="Bold">' + I.bold + '</button><button data-fmt="i" aria-label="Italic">' + I.italic + '</button><button data-fmt="ul" aria-label="Bullet list">' + I.bullets + '</button><button data-fmt="check" aria-label="Checklist">' + I.checks + "</button>" +
-      '<button class="ask-ai" data-act="note-ai-menu">' + I.spark + "<span>Ask AI</span>" + (aiOn ? "" : I.lock.replace("<svg", '<svg class="lk"')) + "</button></div></div>", true);
-    UI.noteId = id;
-    try { document.execCommand("defaultParagraphSeparator", false, "p"); } catch (e) {}
+      '<button class="ask-ai" data-act="note-ai-menu">' + I.spark + "<span>Ask AI</span>" + (aiOn ? "" : I.lock.replace("<svg", '<svg class="lk"')) + "</button></div></div>");
   }
   var noteTimer;
   function flushNote(leaving) {
@@ -1337,6 +1379,7 @@
       var dirty = !!(mine && vt.dirty && local);
       var data = dirty ? mergeState(base || {}, serverForm(local), remote) : remote;
       normalize(keepLocal(data, local));
+      if (Object.prototype.hasOwnProperty.call(g, "comp")) S.comp = g.comp === "pro" || g.comp === "plus" ? g.comp : null;
       startSession({ key: key, salt: salt, iter: g.iter, user: u, auth: auth, srv: true, ver: g.version, dirty: dirty });
       await setBase(remote); await persist();
       savePrefs(); setStatus("synced"); render(); recheckLicense();
@@ -1654,11 +1697,37 @@
   window.addEventListener("pagehide", function () { if (UI.noteId) flushNote(false); });
   document.addEventListener("visibilitychange", function () { if (document.hidden && UI.noteId) flushNote(false); });
   document.addEventListener("change", function (ev) { if (ev.target.id === "restore-file" && ev.target.files[0]) restoreData(ev.target.files[0]); });
+  function typing(t) { return t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)); }
+  function focusNoteSearch() { var q = document.querySelector('#sheet-root [name="nsearch"]'); if (q) { q.focus(); q.select(); } }
   document.addEventListener("keydown", function (ev) {
-    if (ev.key === "Enter" && ev.target.name === "ask") { ev.preventDefault(); A.ask(); }
-    if (ev.key === "Enter" && /^a-/.test(ev.target.name || "")) { ev.preventDefault(); var g = document.getElementById("auth-go"); if (g && !g.disabled) g.click(); }
-    if (ev.key === "Escape") closeSheet();
+    var t = ev.target, nm = t.name || "";
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key === "k" || ev.key === "K")) {
+      if (locked() || V.needClaim) return;
+      ev.preventDefault();
+      if (!document.querySelector('#sheet-root [name="nsearch"]')) A.notes();
+      setTimeout(focusNoteSearch, 30); return;
+    }
+    if (ev.key === "/" && !typing(t) && !ev.ctrlKey && !ev.metaKey && document.querySelector('#sheet-root [name="nsearch"]')) { ev.preventDefault(); focusNoteSearch(); return; }
+    if (ev.key === "Escape") {
+      if (nm === "nsearch" && t.value) { t.value = ""; UI.noteQ = ""; var nl = document.getElementById("notes-list"); if (nl) nl.innerHTML = notesListHTML(""); return; }
+      closeSheet(); return;
+    }
+    if (ev.key !== "Enter" || ev.shiftKey || ev.isComposing || t.isContentEditable || t.tagName !== "INPUT" || t.type === "checkbox" || t.type === "file") return;
+    if (nm === "ask") { ev.preventDefault(); A.ask(); return; }
+    if (/^a-/.test(nm)) { ev.preventDefault(); var g = document.getElementById("auth-go"); if (g && !g.disabled) g.click(); return; }
+    if (/^o-/.test(nm)) { ev.preventDefault(); var od = document.querySelector('[data-act="onb-done"]'); if (od) od.click(); return; }
+    if (nm === "ntitle") { ev.preventDefault(); var nb = document.getElementById("note-body"); if (nb) nb.focus(); return; }
+    if (nm === "nsearch") { ev.preventDefault(); var first = document.querySelector("#notes-list .note-row"); if (first) first.click(); return; }
+    var root = t.closest("#sheet-root"); if (!root) return;
+    var btn = nm === "rename" ? root.querySelector('[data-act="rename-hustle"]') : root.querySelector(".actions .btn-primary:not(:disabled)");
+    if (btn) { ev.preventDefault(); btn.click(); }
   });
+  function onWide() {
+    var open = document.getElementById("sheet-root"), inNotes = open && (open.querySelector(".notes2") || open.querySelector("#notes-list") || open.querySelector(".note-ed"));
+    if (inNotes && !locked()) { var id = UI.noteId; if (id) noteEditor(id); else notesSheet(); }
+    render();
+  }
+  if (wq.addEventListener) wq.addEventListener("change", onWide); else if (wq.addListener) wq.addListener(onWide);
   window.addEventListener("online", function () { recheckLicense(); if (V.srv) syncNow(); else if (V.pendingPw && !V.needClaim) migrate(); });
   window.addEventListener("offline", function () { if (V.srv) setStatus("offline"); });
   window.addEventListener("focus", pullSoon);
